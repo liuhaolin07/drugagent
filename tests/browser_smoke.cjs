@@ -110,6 +110,21 @@ const sseEvents = [
     );
     assert.equal(await page.locator("#go").isDisabled(), true);
 
+    // Open 30-second plain-language glossary
+    await page.locator("#toggle-glossary").click();
+    assert.equal(await page.locator("#glossary-panel").isVisible(), true);
+    await page.locator("#close-glossary").click();
+    assert.equal(await page.locator("#glossary-panel").isVisible(), false);
+
+    // One-click keyless interactive demo walkthrough (real RDKit)
+    await page.locator("#run-demo").click();
+    await page.waitForFunction(() =>
+      document.querySelector("#status").textContent.includes("演示加载完成"),
+    );
+    assert.equal(await page.locator(".pill.done").count(), 4);
+    assert.ok((await page.locator(".plain-summary").count()) >= 2);
+    await page.locator("#exit-replay").click();
+
     // Offline local knowledge search
     await page.locator("#search-button").click();
     await page.waitForSelector(".search-hit");

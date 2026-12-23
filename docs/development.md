@@ -76,6 +76,7 @@ drugagent/
 | `GET /api/search?query=EGFR&top=4` | 本地知识库检索（返回命中及 `mode: semantic\|bm25`） |
 | `GET /api/molimg?smiles=CCO` | RDKit 二维结构图 PNG（亦兼容 `name=gefitinib`） |
 | `POST /api/molecules/inspect` | 离线 RDKit 分子性质计算与可选规则类似物预览 |
+| `GET /api/demo` | 免密钥互动演示（实时 RDKit 性质与类似物计算 + 本地知识库） |
 | `GET /api/run?topic=EGFR` | 兼容版 SSE 分析流（支持 `top_k` / `min_sim` / `parent_name` 查询参数） |
 | `POST /api/runs` | 完整版 SSE 分析流（JSON 请求体，支持自定义 `candidates` 与 SMILES） |
 | `GET /api/runs?limit=50&q=` | 查询持久化运行历史摘要列表 |

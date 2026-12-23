@@ -196,3 +196,146 @@ class AnalysisService:
                 "table_md": gen.get("table_md", ""),
             }
         return result
+
+    async def build_demo_run(self) -> dict[str, Any]:
+        """Build an offline guided walkthrough using real RDKit calculations and local RAG."""
+        demo_candidates = [
+            {
+                "name": "gefitinib",
+                "class": "一代 EGFR 靶向药（吉非替尼）",
+                "smiles": "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1",
+                "note": "经典口服肺癌靶向药",
+            },
+            {
+                "name": "erlotinib",
+                "class": "一代 EGFR 靶向药（厄洛替尼）",
+                "smiles": "COCCOc1cc2ncnc(Nc3cccc(C#C)c3)c2cc1OCCOC",
+                "note": "同代代表口服药物",
+            },
+            {
+                "name": "osimertinib",
+                "class": "三代 EGFR 靶向药（奥希替尼）",
+                "smiles": "COc1cc(N(C)CCN(C)C)c(NC(=O)C=C)cc1Nc1nccc(-c2cn(C)c3ccccc23)n1",
+                "note": "用于克服 T790M 耐药突变",
+            },
+            {
+                "name": "lapatinib",
+                "class": "双靶点抑制剂（拉帕替尼）",
+                "smiles": "CS(=O)(=O)CCNCc1ccc(-c2ccc3ncnc(Nc4ccc(OCc5cccc(F)c5)c(Cl)c4)c3c2)o1",
+                "note": "分子量较大，常作对比对照",
+            },
+        ]
+
+        local_search = await self.workflow.knowledge.search_local("EGFR 抑制剂 耐药", top=4, use_embeddings=False)
+        local_docs = local_search.get("results", [])
+
+        raw_molecules = await self.chemistry.analyze_candidates(demo_candidates)
+        from drugagent.tools.chemistry import render_molecule_table
+        from drugagent.tools.generation import pick_parent
+
+        mol_table_md = render_molecule_table(raw_molecules)
+        parent = pick_parent(raw_molecules)
+        assert parent is not None
+        gen = await asyncio.to_thread(
+            analyze_generation,
+            parent["name"],
+            parent["smiles"],
+            top_k=6,
+            min_sim=0.4,
+        )
+
+        best_analog = (gen.get("analogs") or [None])[0]
+        passing_count = sum(1 for row in raw_molecules if row.get("lipinski_pass"))
+        best_analog_line = (
+            f"其中排名第一的改良方案 **{best_analog['id']}（{best_analog['label']}）**"
+            f"把类药性评分从 {parent['QED']} 提升到了 **{best_analog['QED']}（ΔQED {best_analog['dqed']:+.3f}）**，"
+            f"同时保留了 **{int(round(best_analog['sim'] * 100))}%** 的原结构特征。"
+            if best_analog
+            else "当前参数下未筛出评分更高的类似物。"
+        )
+
+        lit_text = (
+            "**一句话看懂**：EGFR 是肺癌细胞表面常见的“生长开关”，当它发生突变时会促使肿瘤失控增殖；"
+            "EGFR 抑制剂就像精准卡住这个开关的“小钥匙”，目前已经发展到能克服常见耐药突变的第三代药物。\n\n"
+            "**核心资料要点（来自内置本地知识库）**：\n"
+            "- **靶点意义**：EGFR 是非小细胞肺癌（NSCLC）最核心的靶向治疗靶点之一（来源：EGFR 靶点与非小细胞肺癌）。\n"
+            "- **代际演进**：一代药物（如吉非替尼、厄洛替尼）疗效明确但易出现 T790M 耐药突变，三代药物（如奥希替尼）专门覆盖该耐药位点（来源：EGFR 抑制剂的代际与耐药）。\n"
+            "- **早期筛选逻辑**：在新药研发早期，先用 Lipinski 口服规则和 QED 综合评分快速筛掉“难吸收、不像药”的候选分子，可大幅降低实验成本（来源：Lipinski 五规则、QED 类药性定量估计）。"
+        )
+
+        mol_text = (
+            f"**一句话结论**：本次评估的 {len(raw_molecules)} 个经典药物中，共有 **{passing_count} 个通过口服基础体检（Lipinski）**，"
+            f"综合“像药程度（QED）”最高的是 **{parent['name']}（{parent['QED']}）**；"
+            "而拉帕替尼（lapatinib）分子量超过 500 且偏亲油，属于典型“超出常规口服阈值、需要制剂优化”的对照案例。\n\n"
+            "**为什么这样判断**：\n"
+            "- **分子量（MW）与油水性（logP）**：口服药片通常希望分子量 ≤ 500、油水均衡（logP ≤ 5），否则更难穿过肠道进入血液。\n"
+            "- **综合评分（QED）**：满分 1.0，数值越高代表分子的理化性质越接近历史上已经成功上市的口服药物。"
+        )
+
+        stats = gen["stats"]
+        opt_text = (
+            f"**通俗结论**：把表现最佳的 **{parent['name']}** 当作“底稿”，程序自动尝试了 15 种药物化学常见的小改动（就像给配方替换一个小零件），"
+            f"共生成 **{stats['generated']} 个新分子**，其中 **{stats['filtered']} 个通过基础口服体检**，**{stats['improved']} 个综合评分高于原药**。\n\n"
+            f"**亮点与提醒**：{best_analog_line} 需要强调的是，这些改动仅基于计算机理化规则推演，真实药效与安全性仍需后续分子对接和细胞实验验证。"
+        )
+
+        report_summary = (
+            "**一句话总览**\n"
+            f"本次示例以「EGFR 肺癌靶向药」为例，展示了 AI 辅助早期药物筛选的完整 4 步："
+            f"先查证靶点与耐药背景，再用 RDKit 给 {len(raw_molecules)} 个候选药物做“成药体检”，"
+            f"最后以 **{parent['name']}** 为起点自动探索出 {stats['improved']} 个评分更高的改良候选结构。\n\n"
+            "**候选排序与通俗点评**\n"
+            + "\n".join(
+                f"- **{row['name']}**：综合类药性 QED `{row['QED']}`，分子量 `{row['MW']}`，"
+                f"口服基础体检 **{'通过' if row.get('lipinski_pass') else '未通过'}**"
+                for row in sorted(raw_molecules, key=lambda r: -(r.get("QED") or 0))
+            )
+            + "\n\n**下一步建议**\n"
+            "1. 对评分提升最明显的类似物（如 A1、A2）进行蛋白结合对接（Docking），验证改动是否仍能紧密结合 EGFR 靶点；\n"
+            "2. 配置任意 OpenAI 兼容模型密钥后，即可输入你自己的疾病主题与候选分子，启动实时在线文献检索与 AI 深度评审。"
+        )
+
+        refs_md = (
+            "## 参考来源（示例模式 · 本地知识库）\n\n"
+            + "\n".join(
+                f"- {doc.get('title', '')}（{doc.get('source', '本地知识库')}）"
+                for doc in local_docs
+            )
+        )
+
+        return {
+            "is_demo": True,
+            "run_id": "demo-walkthrough",
+            "topic": "EGFR 抑制剂（免密钥互动示例）",
+            "elapsed": 0.4,
+            "candidate_count": len(raw_molecules),
+            "provider_model": "离线演示 · RDKit 实时计算",
+            "stages": {
+                "literature": {
+                    "text": lit_text,
+                    "local": local_docs,
+                    "papers": [],
+                    "warnings": ["当前为免密钥互动演示：本阶段展示内置知识库与示例综述；配置模型后将实时检索 PubMed 论文并由 AI 总结。"],
+                    "search_query": "EGFR inhibitors T790M",
+                    "retrieval_mode": "bm25",
+                },
+                "molecules": {
+                    "text": mol_text,
+                    "table_md": mol_table_md,
+                    "molecules": raw_molecules,
+                    "warnings": [],
+                },
+                "optimization": {
+                    "text": opt_text,
+                    "table_md": gen.get("table_md", ""),
+                    "analogs": gen.get("analogs", []),
+                    "parent": parent["name"],
+                    "parent_props": (gen.get("parent") or {}).get("props"),
+                    "stats": stats,
+                },
+                "report": {
+                    "text": report_summary,
+                    "refs": refs_md,
+                },
+            },
+        }

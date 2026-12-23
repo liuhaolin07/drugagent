@@ -636,6 +636,21 @@ def test_http_rest_sse_post_runs_offline_inspector_and_history(tmp_path: Path):
         assert client.get(f"/api/runs/{run_id}").status_code == 404
 
 
+def test_keyless_demo_endpoint_computes_real_rdkit_data(tmp_path: Path):
+    container = _build_test_container(tmp_path, configured=False)
+    app = create_app(container=container)
+    with TestClient(app) as client:
+        resp = client.get("/api/demo")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["is_demo"] is True
+        assert set(data["stages"].keys()) == {"literature", "molecules", "optimization", "report"}
+        assert len(data["stages"]["molecules"]["molecules"]) == 4
+        assert data["stages"]["optimization"]["stats"]["generated"] > 0
+        assert len(data["stages"]["optimization"]["analogs"]) > 0
+        assert "一句话看懂" in data["stages"]["literature"]["text"]
+
+
 async def test_cli_runs_custom_smiles_and_history(tmp_path: Path):
     container = _build_test_container(tmp_path)
     try:

@@ -1,9 +1,11 @@
 import {
   moleculeKey,
   openMoleculeModal,
+  qedToScore,
   renderAnalogExplorer,
   renderCandidateExplorer,
   renderCompareTray,
+  summarizeSingleMolecule,
 } from "./components.js";
 import {
   el,
@@ -22,10 +24,10 @@ const SHORT = {
   report: "rep",
 };
 const STAGE_LABELS = {
-  literature: "文献检索",
-  molecules: "分子分析",
-  optimization: "分子优化",
-  report: "综合评审",
+  literature: "查资料（文献与知识库）",
+  molecules: "测药性（性质与口服体检）",
+  optimization: "改结构（规则微调优化）",
+  report: "写报告（综合评审）",
 };
 
 const state = {
@@ -206,7 +208,7 @@ function renderCompletedStage(stage, data) {
         .filter((m) => !m.error && m.smiles)
         .map((m) =>
           moleculeCard(m, {
-            caption: `${m.name} · QED ${m.QED ?? "—"}`,
+            caption: `${m.name} · 像药分 ${qedToScore(m.QED) ?? "—"} 分 · ${m.lipinski_pass ? "适合口服" : "口服偏难"}`,
             onSelect: inspectItem,
           }),
         ),
@@ -224,12 +226,12 @@ function renderCompletedStage(stage, data) {
         moleculeCard(
           { ...a, name: `${a.id} · ${a.label || a.transform || ""}` },
           {
-            caption: `${a.id} · ${a.label || a.transform || ""} / QED ${a.qed ?? a.QED} (${formatDelta(a.dqed, 3)}) · 相似度 ${a.sim ?? a.similarity}`,
+            caption: `${a.id} · ${a.label || a.transform || ""} / ${qedToScore(a.qed ?? a.QED) ?? "—"}分 (${a.dqed > 0 ? "+" : ""}${((a.dqed ?? 0) * 100).toFixed(1)}) · 保留 ${Math.round((a.sim ?? a.similarity ?? 0) * 100)}% 结构`,
             onSelect: (item) =>
               inspectItem({
                 ...item,
                 QED: a.QED ?? a.qed,
-                name: `${a.id} (${a.label || a.transform || "类似物"})`,
+                name: `${a.id}（${a.label || a.transform || "改良方案"}）`,
               }),
           },
         ),
@@ -245,7 +247,8 @@ function finishRun(message, failed = false) {
   state.running = false;
   showToolActivity("");
   $("go").disabled = !state.configured;
-  $("go").innerHTML = '开始分析 <span aria-hidden="true">↗</span>';
+  $("go").innerHTML = 'AI 实时分析 <span aria-hidden="true">↗</span>';
+  $("run-demo").disabled = false;
   $("stop-run").hidden = true;
   $("topic").disabled = false;
   $("status").textContent = message;
@@ -283,7 +286,7 @@ function buildRunPayload(topic) {
   if (state.selectedPreset === "custom") {
     candidates = parseCustomCandidates($("custom-candidates-input").value);
     if (!candidates.length) {
-      throw new Error("自定义模式下请至少输入一个候选分子名称或 SMILES。");
+      throw new Error("自定义模式下请至少输入一个候选药物名称或结构编码（SMILES）。");
     }
     if (candidates.length > 20) {
       throw new Error("单次分析最多支持 20 个候选分子。");
@@ -306,21 +309,21 @@ function buildRunPayload(topic) {
 
 function updateComposerSummary() {
   const topK = Number($("opt-top-k").value) || 6;
-  const minSim = (Number($("opt-min-sim").value) || 0.4).toFixed(2);
-  let label = "默认 EGFR 集";
-  let scopeTag = "内置 EGFR 演示候选集";
+  const minSimPct = Math.round((Number($("opt-min-sim").value) || 0.4) * 100);
+  let label = "肺癌 EGFR 演示药组";
+  let scopeTag = "默认演示药组";
   if (state.selectedPreset === "custom") {
     const count = parseCustomCandidates($("custom-candidates-input").value).length;
-    label = `自定义候选 (${count} 个)`;
-    scopeTag = `自定义候选分子 (${count})`;
+    label = `自定义药组 (${count} 个)`;
+    scopeTag = `自定义药组 (${count} 个)`;
   } else {
     const preset = state.presets.find((p) => p.id === state.selectedPreset);
     if (preset) {
-      label = `${preset.label} (${preset.candidates.length} 分子)`;
+      label = `${preset.label}（${preset.candidates.length} 个药）`;
       scopeTag = preset.label;
     }
   }
-  $("composer-summary").textContent = `${label} · Top ${topK} · 相似度 ≥ ${minSim}`;
+  $("composer-summary").textContent = `${label} · 前 ${topK} 改良 · ≥ ${minSimPct}% 相似`;
   $("active-candidate-scope").textContent = scopeTag;
 }
 
@@ -344,7 +347,7 @@ function renderPresetPreview() {
         "span",
         { className: "cand-chip" },
         cand.name,
-        cand.smiles ? el("small", { textContent: "SMILES" }) : null,
+        cand.smiles ? el("small", { textContent: "内置结构" }) : null,
       ),
     );
   }
@@ -372,6 +375,7 @@ async function beginAnalysis(topic) {
 
   $("go").disabled = true;
   $("go").textContent = "分析进行中…";
+  $("run-demo").disabled = true;
   $("stop-run").hidden = false;
   $("topic").disabled = true;
 
@@ -484,7 +488,7 @@ async function loadHealth() {
     if (!state.running) $("go").disabled = !state.configured;
     if (!state.configured) {
       $("config-notice").textContent =
-        "完整多智能体分析需要至少一个 OpenAI 兼容模型（GLM / DeepSeek / OpenAI / 本地 Ollama 等）。本地分子速算器、结构绘图与知识库检索可直接使用。";
+        "还没配置 AI 模型密钥？没关系——直接点右上方的「免密钥看演示 ✦」即可体验完整 4 步流程，或使用下方免费的「单分子体检器」和「科普知识库」。";
       $("config-notice").className = "notice";
       $("config-notice").hidden = false;
     } else {
@@ -496,6 +500,39 @@ async function loadHealth() {
     $("config-notice").textContent = "无法读取服务状态，请确认后端服务正在运行并刷新页面。";
     $("config-notice").className = "notice error";
     $("config-notice").hidden = false;
+  }
+}
+
+async function runKeylessDemo() {
+  if (state.running) return;
+  const demoBtn = $("run-demo");
+  demoBtn.disabled = true;
+  demoBtn.textContent = "正在计算示例…";
+  resetStagePanels();
+  $("status").textContent = "正在用 RDKit 实时计算演示分子…";
+  $("elapsed").textContent = "00:00";
+
+  try {
+    const demo = await requestJson("/api/demo");
+    $("replay-badge").textContent = "免密钥互动演示";
+    $("replay-meta").textContent =
+      "以下分子结构、像药评分与改良方案均为 RDKit 实时真算，解说为教学示例；配置模型密钥后即可对任意主题做实时 AI 分析。";
+    $("replay-banner").hidden = false;
+    $("topic").value = "EGFR 抑制剂";
+    $("elapsed").textContent = `${demo.elapsed}s`;
+
+    for (const stage of STAGES) {
+      if (demo.stages?.[stage]) {
+        renderCompletedStage(stage, demo.stages[stage]);
+      }
+    }
+    $("status").textContent = "演示加载完成 · 可点击分子名看详解，或勾选对比多个分子";
+    document.querySelector(".results-heading")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  } catch (error) {
+    $("status").textContent = `演示加载失败：${error.message}`;
+  } finally {
+    demoBtn.disabled = false;
+    demoBtn.textContent = "免密钥看演示 ✦";
   }
 }
 
@@ -518,6 +555,7 @@ async function replayRun(runId) {
     $("elapsed").textContent =
       detail.elapsed != null ? `${detail.elapsed}s` : "—";
     $("status").textContent = `历史回放 · ${new Date(detail.created_at).toLocaleString("zh-CN")}`;
+    $("replay-badge").textContent = "正在查看历史分析记录";
     $("replay-meta").textContent =
       `「${detail.topic}」· ${detail.candidate_count} 个候选分子${detail.provider_model ? ` · ${detail.provider_model}` : ""}`;
     $("replay-banner").hidden = false;
@@ -554,7 +592,7 @@ async function loadRunHistory(query = "") {
     if (!runs.length) {
       list.textContent = query.trim()
         ? "没有匹配的历史记录。"
-        : "还没有持久化分析记录，完成一次分析后将自动保存并支持交互式回放。";
+        : "还没有历史记录。完成一次 AI 分析后会自动保存，随时可以回放查看。";
     } else {
       for (const run of runs) {
         const row = el(
@@ -568,7 +606,7 @@ async function loadRunHistory(query = "") {
               "div",
               { className: "run-sub" },
               el("span", { textContent: `${run.candidate_count} 个候选` }),
-              run.parent_name ? el("span", { textContent: `母体 ${run.parent_name}` }) : null,
+              run.parent_name ? el("span", { textContent: `改良底稿 ${run.parent_name}` }) : null,
               run.elapsed != null ? el("span", { textContent: `${run.elapsed}s` }) : null,
               el("time", {
                 dateTime: run.created_at,
@@ -589,7 +627,7 @@ async function loadRunHistory(query = "") {
               ? el("a", {
                   className: "text-link",
                   href: `/api/reports/${encodeURIComponent(run.report_path)}`,
-                  textContent: "MD ↓",
+                  textContent: "报告 ↓",
                 })
               : null,
             el("button", {
@@ -644,7 +682,7 @@ async function loadRunHistory(query = "") {
 }
 
 async function runOfflineInspect(event) {
-  event.preventDefault();
+  event?.preventDefault();
   const name = $("inspect-name").value.trim() || "自定义分子";
   const smiles = $("inspect-smiles").value.trim();
   const includeAnalogs = $("inspect-analogs").checked;
@@ -653,7 +691,7 @@ async function runOfflineInspect(event) {
   const btn = $("inspect-btn");
   const output = $("inspect-output");
   btn.disabled = true;
-  output.textContent = "正在使用 RDKit 计算分子性质…";
+  output.textContent = "正在给分子做体检并绘制二维结构…";
 
   try {
     const data = await requestJson("/api/molecules/inspect", {
@@ -662,11 +700,14 @@ async function runOfflineInspect(event) {
       body: JSON.stringify({ name, smiles, include_analogs: includeAnalogs }),
     });
     const mol = data.molecule;
+    const score = qedToScore(mol.QED);
+    const plainVerdict = summarizeSingleMolecule(mol, data.optimization);
+
     const previewCard = el(
       "div",
       { className: "inspect-preview-card" },
       moleculeCard(mol, {
-        caption: `${mol.name} · QED ${mol.QED}`,
+        caption: `${mol.name} · 像药分 ${score} 分`,
         onSelect: inspectItem,
       }),
       el("button", {
@@ -674,30 +715,40 @@ async function runOfflineInspect(event) {
         className: "secondary small",
         style: "margin-top:8px;width:100%;",
         textContent: state.compareMap.has(moleculeKey(mol)) ? "已在对比栏" : "加入对比栏",
-        onClick: () => toggleCompare({ ...mol, kind: "速算分子" }),
+        onClick: () => toggleCompare({ ...mol, kind: "体检分子" }),
       }),
     );
 
     const detailBox = el("div");
+    if (plainVerdict) {
+      detailBox.append(
+        el(
+          "div",
+          { className: "plain-summary" },
+          el("strong", { textContent: "一句话体检结论" }),
+          el("span", { textContent: plainVerdict }),
+        ),
+      );
+    }
+
     detailBox.append(
       el(
         "div",
         { className: "stats-strip" },
-        el("span", { className: "stat-chip" }, "MW", el("strong", { textContent: mol.MW })),
-        el("span", { className: "stat-chip" }, "logP", el("strong", { textContent: mol.logP })),
-        el("span", { className: "stat-chip" }, "TPSA", el("strong", { textContent: mol.TPSA })),
-        el("span", { className: "stat-chip" }, "HBD / HBA", el("strong", { textContent: `${mol.HBD} / ${mol.HBA}` })),
-        el("span", { className: "stat-chip" }, "可旋转键", el("strong", { textContent: mol.rotatable_bonds })),
-        el("span", { className: "stat-chip" }, "QED", el("strong", { textContent: mol.QED })),
+        el("span", { className: "stat-chip" }, "像药评分", el("strong", { textContent: `${score} 分 (QED ${mol.QED})` })),
+        el("span", { className: "stat-chip" }, "分子量 MW", el("strong", { textContent: mol.MW })),
+        el("span", { className: "stat-chip" }, "油水性 logP", el("strong", { textContent: mol.logP })),
+        el("span", { className: "stat-chip" }, "极性面积 TPSA", el("strong", { textContent: mol.TPSA })),
+        el("span", { className: "stat-chip" }, "氢键 供/受", el("strong", { textContent: `${mol.HBD} / ${mol.HBA}` })),
         el(
           "span",
           { className: `badge ${mol.lipinski_pass ? "pass" : "fail"}` },
-          mol.lipinski_pass ? "Lipinski 通过" : `Lipinski 违例(${mol.lipinski_violations})`,
+          mol.lipinski_pass ? "适合口服" : `口服偏难(${mol.lipinski_violations}项)`,
         ),
         el(
           "span",
           { className: `badge ${mol.veber_pass ? "pass" : "fail"}` },
-          mol.veber_pass ? "Veber 通过" : "Veber 超限",
+          mol.veber_pass ? "肠道易吸收" : "吸收偏难",
         ),
       ),
     );
@@ -711,6 +762,7 @@ async function runOfflineInspect(event) {
           compareMap: state.compareMap,
           onToggleCompare: toggleCompare,
           onInspect: inspectItem,
+          showPlainSummary: false,
         },
       );
       detailBox.append(analogHost);
@@ -728,12 +780,27 @@ async function runOfflineInspect(event) {
   }
 }
 
+function toggleGlossary(forceOpen = null) {
+  const panel = $("glossary-panel");
+  const open = forceOpen === null ? panel.hidden : Boolean(forceOpen);
+  panel.hidden = !open;
+  $("toggle-glossary").setAttribute("aria-expanded", String(open));
+  if (open) {
+    panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
 // ── Event Bindings ──────────────────────────────────────────────────────────
 $("analysis-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const topic = $("topic").value.trim();
   if (topic) beginAnalysis(topic);
 });
+
+$("run-demo").addEventListener("click", runKeylessDemo);
+$("toggle-glossary").addEventListener("click", () => toggleGlossary());
+$("open-glossary-inline").addEventListener("click", () => toggleGlossary(true));
+$("close-glossary").addEventListener("click", () => toggleGlossary(false));
 
 $("stop-run").addEventListener("click", () => {
   state.controller?.abort();
@@ -742,7 +809,7 @@ $("stop-run").addEventListener("click", () => {
 $("exit-replay").addEventListener("click", () => {
   $("replay-banner").hidden = true;
   resetStagePanels();
-  $("status").textContent = "等待研究任务";
+  $("status").textContent = "准备就绪 · 可点击「免密钥看演示」立即体验";
   $("elapsed").textContent = "00:00";
 });
 
@@ -800,6 +867,7 @@ for (const sampleBtn of document.querySelectorAll("[data-sample-smiles]")) {
   sampleBtn.addEventListener("click", () => {
     $("inspect-name").value = sampleBtn.dataset.sampleName;
     $("inspect-smiles").value = sampleBtn.dataset.sampleSmiles;
+    runOfflineInspect();
   });
 }
 

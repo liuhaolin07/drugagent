@@ -142,6 +142,11 @@ def create_app(
         except InputValidationError as exc:
             raise HTTPException(422, str(exc)) from None
 
+    @app.get("/api/demo")
+    async def demo_walkthrough():
+        """Keyless interactive demo computed live with RDKit + local knowledge base."""
+        return await app_container.service.build_demo_run()
+
     async def _stream_run(run_request: AnalysisRequest, http_request: Request) -> AsyncIterator[str]:
         async for event in app_container.service.stream_events(run_request):
             if await http_request.is_disconnected():
