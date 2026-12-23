@@ -1,54 +1,77 @@
-# -*- coding: utf-8 -*-
-"""环境自检：依赖、API key、GLM/DeepSeek 连通性、PubChem+RDKit。"""
+"""Portable environment diagnostics. Remote checks are opt-in: `python check_env.py --online`."""
+from __future__ import annotations
+
+import argparse
+import asyncio
 import sys
-print("python", sys.version.split()[0])
-import openai, rdkit, requests, rich
-print("openai", openai.__version__, "| rdkit", rdkit.__version__, "| requests", requests.__version__)
 
-env = {}
-for line in open(r"D:/Hermes/.env", encoding="utf-8", errors="replace"):
-    line = line.strip()
-    if "=" in line and not line.startswith("#"):
-        k, v = line.split("=", 1)
-        env[k.strip()] = v.strip().strip('"').strip("'")
-glm, ds = env.get("GLM_API_KEY", ""), env.get("DEEPSEEK_API_KEY", "")
-print("GLM key:", "有" if glm else "无", "| DeepSeek key:", "有" if ds else "无")
+from drugagent import __version__
+from drugagent.config import Settings
+from drugagent.container import AppContainer
+from drugagent.errors import MissingProviderError
+from drugagent.tools.chemistry import compute_mol_props
 
-from openai import OpenAI
 
-if glm:
-    for model in ["glm-4-flash", "glm-4.5-flash", "glm-4-air", "glm-4-airx"]:
-        try:
-            cli = OpenAI(api_key=glm, base_url="https://open.bigmodel.cn/api/paas/v4", timeout=40)
-            r = cli.chat.completions.create(
-                model=model,
-                messages=[{"role": "user", "content": "用一句话中文打个招呼"}],
-                temperature=0.3)
-            print(f"[GLM {model}] OK ->", (r.choices[0].message.content or "").strip()[:50])
-            break
-        except Exception as e:
-            print(f"[GLM {model}] FAIL ->", repr(e)[:130])
-if ds:
+async def _run_checks(online: bool) -> int:
+    import openai
+    import rdkit
+
+    settings = Settings.from_env()
+    container = AppContainer.build(settings)
     try:
-        cli = OpenAI(api_key=ds, base_url="https://api.deepseek.com", timeout=40)
-        r = cli.chat.completions.create(
-            model="deepseek-chat",
-            messages=[{"role": "user", "content": "用一句话中文打个招呼"}],
-            temperature=0.3)
-        print("[DeepSeek deepseek-chat] OK ->", (r.choices[0].message.content or "").strip()[:50])
-    except Exception as e:
-        print("[DeepSeek] FAIL ->", repr(e)[:130])
+        print(
+            f"DrugAgent v{__version__} / Python {sys.version.split()[0]} / "
+            f"OpenAI {openai.__version__} / RDKit {rdkit.__version__}"
+        )
+        for provider in container.llm.provider_status():
+            state = "已配置" if provider["configured"] else "未配置"
+            print(f"  provider {provider['name']}: {state} / {provider['model']}")
 
-try:
-    r = requests.get(
-        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/gefitinib/property/CanonicalSMILES/JSON",
-        timeout=30)
-    smi = r.json()["PropertyTable"]["Properties"][0]["CanonicalSMILES"]
-    from rdkit import Chem
-    from rdkit.Chem import Descriptors, QED
-    m = Chem.MolFromSmiles(smi)
-    print("PubChem+RDKit OK -> gefitinib MW =", round(Descriptors.MolWt(m), 1),
-          "| QED =", round(QED.qed(m), 3))
-    print("SMILES:", smi[:80])
-except Exception as e:
-    print("PubChem FAIL ->", repr(e)[:200])
+        ethanol = compute_mol_props("CCO")
+        assert ethanol and abs(ethanol["MW"] - 46.07) < 0.01
+        print("PASS RDKit 分子性质计算")
+
+        search = await container.knowledge.search_local("EGFR", top=2, use_embeddings=False)
+        assert search["results"], "本地知识库无可检索内容"
+        print(f"PASS 本地 BM25 检索（命中 {len(search['results'])} 条）")
+        print(f"网页监听：{settings.host}:{settings.port}")
+
+        if not online:
+            print("在线模型与数据源未检查；使用 --online 显式验证。")
+            return 0
+
+        if not container.llm.available():
+            raise MissingProviderError()
+
+        smi = await container.chemistry.fetch_smiles_from_pubchem("gefitinib")
+        assert compute_mol_props(smi)
+        print("PASS PubChem + RDKit")
+
+        pubmed = await container.knowledge.search_pubmed("EGFR inhibitors", retmax=1)
+        assert pubmed["results"]
+        print("PASS PubMed")
+
+        reply = await container.llm.chat([{"role": "user", "content": "请回复：连接正常"}])
+        assert reply
+        print("PASS 模型响应")
+        return 0
+    except Exception as error:
+        print(f"环境检查失败：{type(error).__name__}；请检查凭证、网络和服务日志。")
+        return 1
+    finally:
+        await container.aclose()
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="DrugAgent 环境自检")
+    parser.add_argument(
+        "--online",
+        action="store_true",
+        help="额外验证模型、PubMed 和 PubChem（会调用模型 API）",
+    )
+    args = parser.parse_args(argv)
+    return asyncio.run(_run_checks(args.online))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

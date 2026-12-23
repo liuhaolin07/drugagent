@@ -1,14 +1,29 @@
 # Python
 __pycache__/
 *.pyc
+*.egg-info/
+build/
 .venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
 
-# 运行日志
+# Logs
 *.log
 
-# 运行时缓存（自动重建，不入库）
+# Runtime caches & SQLite databases (rebuilt / user runtime data)
 data/embed_cache.json
 data/paper_cache.json
+data/smiles_cache.json
+*.db
+*.db-wal
+*.db-shm
 
-# 报告输出（示例见 docs/example_report_EGFR.md）
+# Generated reports & storage
 reports/*.md
+reports/history.db*
+storage/
+
+# Generated source handoff archives
+dist/

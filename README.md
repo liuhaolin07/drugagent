@@ -1,99 +1,97 @@
-# DrugAgent · 多智能体药物发现平台
+# DrugAgent · 多智能体药物发现工作台
 
-**从文献依据到分子优化，把每一步探索变成可追踪的研究结果。**
+**从文献依据到分子优化，把每一步探索变成可追踪、可对比、可回放的研究结果。**
 
-DrugAgent v0.5 将文献检索、分子分析、规则式类似物优化与综合评审连接成一个工作台。提供网页与命令行入口，支持实时进度、RDKit 结构图、本地知识检索及报告归档下载。
+DrugAgent v0.6 完成统一架构重构：将文献检索、并发分子分析、规则式类似物优化与综合评审整合进标准 Python 包 `drugagent`，支持原生 OpenAI Tool Calling、实时流式输出、任意 OpenAI 兼容模型、自定义候选分子/SMILES 输入、交互式并排对比与 SQLite 持久化历史回放。
 
-**Python 3.12 · FastAPI · RDKit · Docker Compose**
+**Python 3.12 · FastAPI · AsyncOpenAI · httpx · Pydantic v2 · RDKit · SQLite · Docker Compose**
 
-> v0.5 运行代码与完整部署资源位于 [`codex/platform-deployment-handoff`](https://github.com/liuhaolin07/drugagent/tree/codex/platform-deployment-handoff) 分支。请使用下方命令拉取该分支。
+[快速开始](#快速开始) · [架构升级](#v06-核心重构) · [开发与 API](docs/development.md) · [部署说明](docs/deployment.md)
 
-[快速开始](#快速开始) · [部署说明](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/deployment.md) · [本地 Agent 交接](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/LOCAL_AGENT_HANDOFF.md) · [验收记录](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/deployment.md#验收记录) · [开发与 API](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/development.md)
+![DrugAgent 工作台预览](docs/images/workspace-desktop.png)
 
-![DrugAgent v0.5 分析工作台](docs/images/workspace-desktop.png)
+## 核心能力
 
-*实际工作台截图：未配置模型密钥时，页面说明可用能力与配置要求；本地知识检索仍可使用。*
-
-## 能做什么
-
-| 能力 | 结果 |
+| 模块 | 能力与结果 |
 | --- | --- |
-| 文献检索 | 本地语料与 PubMed 摘要检索，保留论文 PMID 和知识来源 |
-| 分子分析 | 从 PubChem 获取 SMILES，用 RDKit 计算 MW、logP、TPSA、HBD、HBA、QED 与 Lipinski 判定 |
-| 分子优化 | 15 种规则式修饰枚举类似物，按 Lipinski、相似度和 QED 筛选、排序 |
-| 综合评审 | 模型解读已有证据，代码生成性质表、优化表与参考来源 |
-| 研究工作台 | 四阶段实时进度、候选与类似物结构图、来源警告、Markdown 报告下载 |
-| 一键交付 | 固定依赖与哈希校验、Docker 健康检查、非 root 运行、报告及缓存持久化 |
+| 文献检索 | 本地 RAG（语义向量 + BM25 自动回退）与 PubMed 异步并发检索，支持智能体通过原生 Tool Calling 按需补检 |
+| 分子分析 | 支持内置 EGFR 集、预设对照集及自定义 `名称 / SMILES`；并发查询 PubChem + 缓存，RDKit 计算 MW、logP、TPSA、HBD、HBA、可旋转键、QED、Lipinski 与 Veber |
+| 分子优化 | 15 种药物化学规则式修饰枚举类似物，支持自定义 `Top K`、最低 Tanimoto 相似度与指定母体，按 QED 排序并计算 ΔQED / ΔlogP |
+| 综合评审 | 流式输出结构化评审意见，代码确定性附加性质表、优化表与真实来源参考文献 |
+| 交互工作台 | 实时流式进度、表格排序/筛选、最多 4 分子并排对比、二维结构弹窗与 SMILES 一键复制、离线 SMILES 速算器 |
+| 持久化与交付 | SQLite 结构化运行历史（支持搜索、一键回放与删除）+ 原子 Markdown 报告归档 + 轻量 Docker 单容器部署 |
 
-当前使用**内置 EGFR 演示候选集**。研究主题用于文献检索和解读，不会自动替换为其他靶点的候选分子。类似物来自 RDKit 规则式枚举，仍需实验与对接验证。
+## v0.6 核心重构
+
+- **统一工程包结构**：收敛所有模块至 `drugagent/`（`config`、`schemas`、`errors`、`container`、`llm`、`tools`、`agents`、`storage`、`service`、`api`、`cli`），新增 `pyproject.toml` 并彻底消除模块级全局单例，保留 `web.py` / `run.py` / `check_env.py` 兼容入口。
+- **异步执行与原生工具调用**：全面迁移至 `AsyncOpenAI` + `httpx.AsyncClient`；工具型智能体采用原生 Function Calling（不支持时自动降级兼容 JSON 协议），解读与评审阶段实时流式推送 `delta`；PubMed 与本地检索并发、多分子 PubChem 限流并发、RDKit 计算卸载至工作线程。
+- **任意 OpenAI 兼容模型**：除 GLM 与 DeepSeek 预设外，原生支持 `OPENAI_API_KEY` / `OPENAI_BASE_URL`、`DRUGAGENT_LLM_BASE_URL`（如 Ollama、vLLM、OpenRouter）及 `DRUGAGENT_PROVIDERS_JSON` 自定义回退链。
+- **交互式研究工作台**：支持自定义候选分子与 SMILES 输入、前端表格筛选排序、候选与类似物跨阶段并排对比、离线 SMILES 速算与历史分析交互回放。
 
 ## 快速开始
 
-需要已运行的 Docker Desktop，或 Docker Engine + Compose v2.20+。无需自行安装 Python、RDKit、Node.js、数据库或 GPU 环境。
+### 方式一：Docker Compose（推荐）
+
+需要 Docker Desktop 或 Docker Engine + Compose v2.20+，无需手工安装 Python 或 RDKit：
 
 ```bash
-git clone --branch codex/platform-deployment-handoff --single-branch https://github.com/liuhaolin07/drugagent.git
+git clone https://github.com/liuhaolin07/drugagent.git
 cd drugagent
+cp .env.example .env   # 可选：填写任意 OpenAI 兼容模型密钥；无密钥也可体验离线工具
 docker compose up -d --build --wait --wait-timeout 120
 ```
 
-默认在本机 `http://localhost:8077` 访问。首次会下载镜像和依赖，之后复用构建结果。
+默认访问 `http://localhost:8077`。Windows 可双击 `start.bat`，Linux / macOS 可运行 `sh scripts/start.sh`。
 
-- **Windows**：进入项目后，也可直接双击 `start.bat`。
-- **Linux / macOS**：也可执行 `sh scripts/start.sh`；Linux 已实测，macOS 尚未实测。
-- **完整分析**：将 `.env.example` 复制为 `.env`，在本机编辑器中填写 `GLM_API_KEY` 或 `DEEPSEEK_API_KEY`，再重新执行启动命令。已有 `.env` 时保留其中配置；密钥不要提交到 Git。
-- **无密钥体验**：本地 BM25 知识检索与按 SMILES 绘图可用；完整分析会明确提示模型待配置。
-- **端口被占用**：在 `.env` 设置 `DRUGAGENT_PORT=8080`，重新启动后使用对应端口。
+### 方式二：Python 本地运行
 
-推荐由部署者统一配置模型并部署服务，让其他人打开网址使用。服务器、域名、HTTPS 与 SSE 反向代理步骤见 [部署说明](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/deployment.md)。当前是共享研究工作区，访问者共用历史报告。
-
-## 让本地 Agent 接手
-
-把下面的任务交给本地 agent 即可。完整代码与部署资源都在 GitHub，不依赖云端附件：
-
-```text
-请拉取 liuhaolin07/drugagent 的 codex/platform-deployment-handoff 分支，
-先阅读 docs/LOCAL_AGENT_HANDOFF.md，
-按文档完成本机 Docker 部署、基础功能、真实在线分析及重启持久化验收。
-保留已有配置，密钥仅使用本机环境变量或未跟踪的 .env，不要在聊天或日志中输出。
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+python check_env.py
+python web.py          # 或 drugagent-web
 ```
 
-[Agent 交接清单](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/LOCAL_AGENT_HANDOFF.md) 包含 Windows / Linux 命令、模型配置、验收标准、已知偏差与排错步骤。当前 v0.5 运行代码与部署资源位于 `codex/platform-deployment-handoff` 分支，本页提供统一入口。
+命令行运行（与 Web 共用同一套异步引擎与持久化存储）：
+
+```bash
+# 默认 EGFR 演示分析
+python run.py "EGFR 抑制剂"
+
+# 自定义候选分子与 SMILES（不依赖内置演示集）
+drugagent "激酶抑制剂成药性对比" --preset kinase_offline --top-k 8 --min-sim 0.45
+drugagent "自定义小分子优化" --smiles "aspirin=CC(=O)Oc1ccccc1C(=O)O" --smiles "ibuprofen=CC(C)Cc1ccc(C(C)C(=O)O)cc1"
+
+# 查看历史分析记录
+drugagent --history
+```
+
+## 模型配置
+
+将 `.env.example` 复制为 `.env` 或通过环境变量注入（环境变量优先级高于 `.env`）：
+
+- **GLM / DeepSeek**：配置 `GLM_API_KEY`（默认 `glm-4-flash` + `embedding-3`）或 `DEEPSEEK_API_KEY`（`deepseek-chat`）。
+- **OpenAI / 兼容网关**：配置 `OPENAI_API_KEY`，可选 `OPENAI_BASE_URL`、`OPENAI_MODEL`。
+- **本地模型（Ollama / vLLM 等）**：配置 `DRUGAGENT_LLM_BASE_URL=http://127.0.0.1:11434/v1` 与 `DRUGAGENT_LLM_MODEL`。
+- **无密钥模式**：离线分子性质速算与类似物枚举、二维结构绘图、本地 BM25 知识检索与历史回放均可直接使用。
 
 ## 工作流程
 
 ```mermaid
 flowchart LR
-    Q["研究主题"] --> L["文献检索<br/>本地知识库 + PubMed"]
-    L --> M["分子分析<br/>PubChem + RDKit"]
-    M --> O["分子优化<br/>规则枚举 + 性质筛选"]
-    O --> R["综合评审<br/>研究报告 + 参考来源"]
+    Q["研究主题 + 候选分子 / SMILES"] --> L["01 文献检索<br/>本地 RAG ∥ PubMed + 原生 Tool Calling"]
+    L --> M["02 分子分析<br/>并发 PubChem + RDKit 性质计算"]
+    M --> O["03 分子优化<br/>15 种 SMARTS 枚举 + QED / 相似度筛选"]
+    O --> R["04 综合评审<br/>流式报告 + 权威数据表 + SQLite 归档"]
 ```
 
-网页与 CLI 共用分析服务和报告存储。分子数据先计算，再交给模型解读；性质表、优化表和引用由代码生成。来源不可用时明确提示，所有候选分子均无法获取或流程未完成时不会发布成功报告。
+## 测试与验证
 
-## 验证情况
+```bash
+pytest -v
+```
 
-| 范围 | 验证结果 |
-| --- | --- |
-| Linux Docker | 完整构建、发布包全新目录启动、真实分子计算与 PNG、报告下载、重建后持久化通过 |
-| 后端回归 | 云端 19 项测试通过，覆盖模型回退、SSE、CLI、真实 RDKit 与报告存储 |
-| Windows Docker | 依据本地 agent 报告，`start.bat`、基础功能、4 次真实在线分析及重启持久化通过 |
-| 浏览器 | 1440 / 390 宽度、阶段进度、结构图、安全 Markdown 渲染与失败恢复通过 |
-| 待验证范围 | macOS、ARM、具体云平台与公网域名部署 |
+测试覆盖类型化配置、多提供方与自定义端点回退、原生 Tool Calling 与流式输出、并发 PubChem/PubMed、RDKit 性质与规则优化、SQLite 历史库与原子报告安全校验、FastAPI HTTP/SSE/POST 接口及 CLI。
 
-Windows 在线验收取得真实 PubMed 论文和分子数据；示例 gefitinib 生成 55 个类似物，48 个通过筛选，展示 Top 6。验收基于提交 `fe41c77`；模型与网络可用性仍需在新部署机器上独立确认。详细来源与已知偏差见 [验收记录](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/deployment.md#验收记录)。
-
-## 文档与开发
-
-| 入口 | 内容 |
-| --- | --- |
-| [部署说明](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/deployment.md) | Docker、服务器与域名接入、数据持久化、更新与排错 |
-| [Agent 交接](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/LOCAL_AGENT_HANDOFF.md) | 从拉取仓库到完整验收的可执行清单 |
-| [开发与 API 参考](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/development.md) | Python 本地启动、配置变量、模块架构、接口与测试命令 |
-| [.env.example](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/.env.example) | 模型、端口和存储路径配置模板 |
-| [旧版报告示例](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/docs/example_report_EGFR.md) | 报告结构示例，非本次 Windows 验收产物 |
-
-默认模型为 GLM，支持 DeepSeek 对话回退；语义检索不可用时使用 BM25。本地开发支持 `python web.py`、`python run.py "EGFR 抑制剂"`，详见开发文档。
-
-项目使用 [MIT License](https://github.com/liuhaolin07/drugagent/blob/codex/platform-deployment-handoff/LICENSE)。仅供学习与研究，不构成医疗建议。
+项目采用 [MIT License](LICENSE)。计算性质与规则式类似物未经实验验证，仅供学习与研究，不构成医疗建议。
