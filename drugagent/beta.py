@@ -63,10 +63,12 @@ async def _json(send, status: int, payload: dict, extra_headers=()):
 _SESSION_COOKIE = "__Host-drugagent_session"
 _SESSION_SECONDS = 28800
 _LOGIN_MAX_BYTES = 4096
+_LOGIN_NONCE_COOKIE = "__Host-drugagent_login_nonce"
 
 
 async def _login_page(send, status=200, error=False):
     notice = '<p class="error" role="alert">账号或密码错误，请重试。</p>' if error else ""
+    nonce = secrets.token_urlsafe(32)
     body = ("""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -83,25 +85,28 @@ button:focus-visible,input:focus-visible{outline:3px solid #42b8aa;outline-offse
 <h1>欢迎体验 DrugAgent</h1><p>使用发放给你的专属内测账号登录。</p>
 """ + notice + """
 <form action="/beta/login" method="post">
+<input type="hidden" name="nonce" value="__LOGIN_NONCE__">
 <label for="name">用户名</label><input name="name" id="name" required autocomplete="username" maxlength="40">
 <label for="password">邀请密码</label><input name="password" id="password" type="password" required autocomplete="current-password" maxlength="256">
 <button type="submit">进入研究工作台</button></form>
 <p class="note">科研用途，仅供邀测。不提供医疗建议；请勿输入个人健康资料或未公开研究数据。每个账号初始提供 3 次完整分析机会。</p>
-</main></body></html>""").encode("utf-8")
+</main></body></html>""").replace("__LOGIN_NONCE__", nonce).encode("utf-8")
     await send({"type": "http.response.start", "status": status, "headers": [
         (b"content-type", b"text/html; charset=utf-8"),
         (b"cache-control", b"no-store"),
         (b"x-content-type-options", b"nosniff"),
         (b"x-frame-options", b"DENY"),
-        (b"referrer-policy", b"no-referrer"),
+        (b"referrer-policy", b"strict-origin-when-cross-origin"),
+        (b"set-cookie", f"{_LOGIN_NONCE_COOKIE}={nonce}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=600".encode("ascii")),
         (b"content-security-policy", b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
     ]})
     await send({"type": "http.response.body", "body": body})
 
 
-async def _redirect(send, cookie):
+async def _redirect(send, cookie, clear_login_cookie=False):
     await send({"type": "http.response.start", "status": 303, "headers": [
         (b"location", b"/"),
+        *([(b"set-cookie", f"{_LOGIN_NONCE_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0".encode("ascii"))] if clear_login_cookie else []),
         (b"set-cookie", cookie.encode("ascii")),
         (b"cache-control", b"no-store"),
     ]})
@@ -139,11 +144,11 @@ class PreviewGateway:
             password.encode("utf-8"), expected.encode("utf-8")
         )
 
-    def _cookie_token(self, headers) -> str:
+    def _cookie_token(self, headers, cookie_name=_SESSION_COOKIE) -> str:
         try:
             cookie = SimpleCookie()
             cookie.load(headers.get(b"cookie", b"").decode("ascii"))
-            item = cookie.get(_SESSION_COOKIE)
+            item = cookie.get(cookie_name)
             return item.value if item else ""
         except (CookieError, UnicodeError, ValueError):
             return ""
@@ -168,7 +173,11 @@ class PreviewGateway:
         return name if self._valid_credentials(name, password) else None
 
     async def _login(self, headers, receive, send):
-        if self._cross_site(headers):
+        # Browsers can send an opaque or empty Origin on form navigations.
+        # A same-origin form nonce and Secure __Host- cookie are independently
+        # required below. Explicitly foreign non-opaque origins stay blocked.
+        origin = headers.get(b"origin", b"")
+        if origin not in (b"", b"null") and self._cross_site(headers):
             await _json(send, 403, {"detail": "Cross-site login refused"})
             return
         if headers.get(b"content-type", b"").split(b";", 1)[0].strip() != b"application/x-www-form-urlencoded":
@@ -194,11 +203,16 @@ class PreviewGateway:
             if not message.get("more_body", False):
                 break
         try:
-            fields = parse_qs(bytes(data).decode("utf-8"), strict_parsing=True, max_num_fields=2)
+            fields = parse_qs(bytes(data).decode("utf-8"), strict_parsing=True, max_num_fields=3)
             name, = fields["name"]
             password, = fields["password"]
+            nonce, = fields["nonce"]
         except (ValueError, KeyError, UnicodeError):
             await _login_page(send, 401, error=True)
+            return
+        expected_nonce = self._cookie_token(headers, _LOGIN_NONCE_COOKIE)
+        if not expected_nonce or not hmac.compare_digest(nonce.encode("utf-8"), expected_nonce.encode("utf-8")):
+            await _json(send, 403, {"detail": "Login form expired. Reopen the home page."})
             return
         if not self._valid_credentials(name, password):
             await _login_page(send, 401, error=True)
@@ -213,7 +227,7 @@ class PreviewGateway:
             self._sessions.pop(self._cookie_token(headers), None)
             token = secrets.token_urlsafe(32)
             self._sessions[token] = (name, now + _SESSION_SECONDS)
-        await _redirect(send, f"{_SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={_SESSION_SECONDS}")
+        await _redirect(send, f"{_SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={_SESSION_SECONDS}", clear_login_cookie=True)
 
     async def _lifetime(self, receive, send):
         while True:
