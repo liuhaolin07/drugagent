@@ -100,6 +100,21 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"Max-Age=0", headers[b"set-cookie"])
         self.assertEqual((await request(self.gateway, "/api/runs", extra=auth))[0], 401)
 
+    async def test_reverse_proxy_public_origin(self):
+        gateway = PreviewGateway({"test1": PASSWORD}, lambda user: None,
+                                 public_origin="https://public.example")
+        form = [(b"content-type", b"application/x-www-form-urlencoded"),
+                (b"host", b"internal:10000")]
+        payload = f"name=test1&password={PASSWORD}".encode()
+        status, _, _ = await raw_request(
+            gateway, "/beta/login", "POST", extra=form + [(b"origin", b"https://public.example")],
+            body=payload)
+        self.assertEqual(status, 303)
+        status, _, _ = await raw_request(
+            gateway, "/beta/login", "POST", extra=form + [(b"origin", b"https://other.example")],
+            body=payload)
+        self.assertEqual(status, 403)
+
     async def test_account_separation(self):
         result = await request(self.gateway, "/api/runs", "POST", "test1")
         self.assertEqual(result, (200, {"user": "test1", "runs": 1}))
