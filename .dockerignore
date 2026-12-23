@@ -16,9 +16,12 @@ data/smiles_cache.json
 *.db-wal
 *.db-shm
 storage
+!drugagent/storage/
+!drugagent/storage/**
 node_modules
 tests/*
 !tests/test_beta_preview.py
+!tests/test_platform.py
 docs
 .pytest_cache
 .coverage
