@@ -116,8 +116,9 @@ class PreviewGateway:
     """
 
     def __init__(self, users, app_factory, *, per_user=3, total=30,
-                 concurrent=1, api_requests_per_minute=120):
+                 concurrent=1, api_requests_per_minute=120, public_origin=None):
         self._users = dict(users)
+        self._public_origin = public_origin.rstrip('/') if public_origin else None
         self._factory = app_factory
         self._apps = {}
         self._counts = defaultdict(int)
@@ -227,21 +228,24 @@ class PreviewGateway:
                 await send({"type": "lifespan.shutdown.complete"})
                 return
 
-    @staticmethod
-    def _cross_site(headers) -> bool:
-        if headers.get(b"sec-fetch-site", b"").lower() == b"cross-site":
-            return True
+    def _cross_site(self, headers) -> bool:
         origin = headers.get(b"origin", b"")
-        if not origin:
-            return False
-        try:
-            parsed = urlsplit(origin.decode("ascii"))
-            return not (
-                parsed.scheme in ("http", "https")
-                and parsed.netloc.lower().encode("ascii") == headers.get(b"host", b"").lower()
-            )
-        except (UnicodeError, ValueError):
-            return True
+        if origin:
+            try:
+                value = origin.decode("ascii")
+                # The public origin is configured independently of the internal
+                # Host header rewritten by the hosting proxy. Never trust a
+                # client-supplied forwarded-host header.
+                if self._public_origin:
+                    return value != self._public_origin
+                parsed = urlsplit(value)
+                return not (
+                    parsed.scheme in ("http", "https")
+                    and parsed.netloc.lower().encode("ascii") == headers.get(b"host", b"").lower()
+                )
+            except (UnicodeError, ValueError):
+                return True
+        return headers.get(b"sec-fetch-site", b"").lower() == b"cross-site"
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
@@ -363,6 +367,7 @@ def build_preview():
         per_user=_setting("DRUGAGENT_BETA_RUNS_PER_USER", 3, 1, 10),
         total=_setting("DRUGAGENT_BETA_TOTAL_RUNS", 30, 1, 100),
         concurrent=1,
+        public_origin=os.environ.get('DRUGAGENT_BETA_ORIGIN') or os.environ.get('RENDER_EXTERNAL_URL'),
     ), settings
 
 
