@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 import unittest
+from urllib.parse import urlencode
 
 from drugagent.beta import PreviewGateway, load_users
 
@@ -35,6 +36,20 @@ async def raw_request(gateway, path="/", method="GET", user=None, extra=(), body
 async def request(gateway, path="/", method="GET", user=None, extra=()):
     status, _, body = await raw_request(gateway, path, method, user, extra)
     return status, json.loads(body)
+
+
+async def form_login(gateway, user, password, extra=(), bad_nonce=False):
+    status, headers, page = await raw_request(gateway, "/beta/login")
+    assert status == 200
+    cookie = headers[b"set-cookie"].split(b";", 1)[0]
+    nonce = cookie.split(b"=", 1)[1].decode()
+    assert nonce.encode() in page
+    data = urlencode({"name": user, "password": password,
+                      "nonce": "invalid" if bad_nonce else nonce}).encode()
+    return await raw_request(
+        gateway, "/beta/login", "POST",
+        extra=[(b"content-type", b"application/x-www-form-urlencoded"), (b"cookie", cookie)] + list(extra),
+        body=data)
 
 
 class PreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -71,18 +86,16 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.created, [])
 
     async def test_browser_login_logout_and_account_separation(self):
-        form = [(b"content-type", b"application/x-www-form-urlencoded")]
-        status, _, _ = await raw_request(
-            self.gateway, "/beta/login", "POST", extra=form,
-            body=b"name=test1&password=wrong")
+        status, _, _ = await form_login(self.gateway, "test1", "wrong")
         self.assertEqual(status, 401)
-        status, _, _ = await raw_request(
-            self.gateway, "/beta/login", "POST", extra=form + [(b"sec-fetch-site", b"cross-site")],
-            body=f"name=test1&password={PASSWORD}".encode())
+        status, _, _ = await form_login(self.gateway, "test1", PASSWORD,
+                                         extra=[(b"origin", b"https://foreign.invalid"),
+                                                (b"sec-fetch-site", b"cross-site")])
         self.assertEqual(status, 403)
-        status, headers, _ = await raw_request(
-            self.gateway, "/beta/login", "POST", extra=form,
-            body=f"name=test1&password={PASSWORD}".encode())
+        status, _, _ = await form_login(self.gateway, "test1", PASSWORD, bad_nonce=True)
+        self.assertEqual(status, 403)
+        status, headers, _ = await form_login(self.gateway, "test1", PASSWORD,
+                                              extra=[(b"origin", b"null")])
         self.assertEqual(status, 303)
         self.assertEqual(headers[b"location"], b"/")
         cookie = headers[b"set-cookie"]
@@ -103,16 +116,12 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
     async def test_reverse_proxy_public_origin(self):
         gateway = PreviewGateway({"test1": PASSWORD}, lambda user: None,
                                  public_origin="https://public.example")
-        form = [(b"content-type", b"application/x-www-form-urlencoded"),
-                (b"host", b"internal:10000")]
-        payload = f"name=test1&password={PASSWORD}".encode()
-        status, _, _ = await raw_request(
-            gateway, "/beta/login", "POST", extra=form + [(b"origin", b"https://public.example")],
-            body=payload)
+        form = [(b"host", b"internal:10000")]
+        status, _, _ = await form_login(
+            gateway, "test1", PASSWORD, extra=form + [(b"origin", b"https://public.example")])
         self.assertEqual(status, 303)
-        status, _, _ = await raw_request(
-            gateway, "/beta/login", "POST", extra=form + [(b"origin", b"https://other.example")],
-            body=payload)
+        status, _, _ = await form_login(
+            gateway, "test1", PASSWORD, extra=form + [(b"origin", b"https://other.example")])
         self.assertEqual(status, 403)
 
     async def test_account_separation(self):
