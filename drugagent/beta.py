@@ -13,10 +13,12 @@ import hmac
 import json
 import os
 import re
+import secrets
+from http.cookies import SimpleCookie, CookieError
 from collections import defaultdict, deque
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from drugagent.api import create_app
 from drugagent.config import Settings
@@ -58,6 +60,53 @@ async def _json(send, status: int, payload: dict, extra_headers=()):
     })
     await send({"type": "http.response.body", "body": body})
 
+_SESSION_COOKIE = "__Host-drugagent_session"
+_SESSION_SECONDS = 28800
+_LOGIN_MAX_BYTES = 4096
+
+
+async def _login_page(send, status=200, error=False):
+    notice = '<p class="error" role="alert">账号或密码错误，请重试。</p>' if error else ""
+    body = ("""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DrugAgent 内测登录</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f1f5f9;color:#172b3a;font:16px system-ui,sans-serif;padding:24px}
+main{width:min(100%,440px);background:white;border:1px solid #dbe5e9;border-radius:18px;padding:34px;box-shadow:0 10px 35px #183b4e12}
+.brand{color:#167e78;font-size:14px;font-weight:700;letter-spacing:.08em}
+h1{font-size:28px;margin:12px 0}p{color:#506675;line-height:1.6}label{display:block;font-weight:600;margin:18px 0 6px}
+input{width:100%;font:inherit;padding:12px;border:1px solid #a9bdc8;border-radius:8px}
+button{width:100%;font:inherit;font-weight:700;margin-top:24px;padding:12px;border:0;background:#167e78;color:white;border-radius:8px;cursor:pointer}
+button:focus-visible,input:focus-visible{outline:3px solid #42b8aa;outline-offset:2px}.note{font-size:13px;margin-top:24px}.error{color:#b91c1c}
+</style></head><body><main><div class="brand">DrugAgent · Research Preview</div>
+<h1>欢迎体验 DrugAgent</h1><p>使用发放给你的专属内测账号登录。</p>
+""" + notice + """
+<form action="/beta/login" method="post">
+<label for="name">用户名</label><input name="name" id="name" required autocomplete="username" maxlength="40">
+<label for="password">邀请密码</label><input name="password" id="password" type="password" required autocomplete="current-password" maxlength="256">
+<button type="submit">进入研究工作台</button></form>
+<p class="note">科研用途，仅供邀测。不提供医疗建议；请勿输入个人健康资料或未公开研究数据。每个账号初始提供 3 次完整分析机会。</p>
+</main></body></html>""").encode("utf-8")
+    await send({"type": "http.response.start", "status": status, "headers": [
+        (b"content-type", b"text/html; charset=utf-8"),
+        (b"cache-control", b"no-store"),
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"content-security-policy", b"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"),
+    ]})
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _redirect(send, cookie):
+    await send({"type": "http.response.start", "status": 303, "headers": [
+        (b"location", b"/"),
+        (b"set-cookie", cookie.encode("ascii")),
+        (b"cache-control", b"no-store"),
+    ]})
+    await send({"type": "http.response.body", "body": b""})
+
 
 class PreviewGateway:
     """ASGI boundary: unique credentials, separated app instances, bounded pilot usage.
@@ -80,8 +129,32 @@ class PreviewGateway:
         self._api_limit = api_requests_per_minute
         self._recent = defaultdict(deque)
         self._lock = asyncio.Lock()
+        self._sessions = {}  # token -> (user, expiry); restart invalidates sessions
+        self._login_recent = deque()
+
+    def _valid_credentials(self, name: str, password: str) -> bool:
+        expected = self._users.get(name)
+        return expected is not None and hmac.compare_digest(
+            password.encode("utf-8"), expected.encode("utf-8")
+        )
+
+    def _cookie_token(self, headers) -> str:
+        try:
+            cookie = SimpleCookie()
+            cookie.load(headers.get(b"cookie", b"").decode("ascii"))
+            item = cookie.get(_SESSION_COOKIE)
+            return item.value if item else ""
+        except (CookieError, UnicodeError, ValueError):
+            return ""
 
     def _authorize(self, headers) -> str | None:
+        token = self._cookie_token(headers)
+        if token:
+            session = self._sessions.get(token)
+            if session and session[1] > monotonic():
+                return session[0]
+        # Retain explicit Basic authorization for non-browser clients; do not
+        # send a WWW-Authenticate challenge that forces browser-native dialogs.
         auth = headers.get(b"authorization", b"")
         try:
             scheme, encoded = auth.split(b" ", 1)
@@ -91,12 +164,55 @@ class PreviewGateway:
             name, password = decoded.split(":", 1)
         except (ValueError, UnicodeError, binascii.Error):
             return None
-        expected = self._users.get(name)
-        if expected is None or not hmac.compare_digest(
-            password.encode("utf-8"), expected.encode("utf-8")
-        ):
-            return None
-        return name
+        return name if self._valid_credentials(name, password) else None
+
+    async def _login(self, headers, receive, send):
+        if self._cross_site(headers):
+            await _json(send, 403, {"detail": "Cross-site login refused"})
+            return
+        if headers.get(b"content-type", b"").split(b";", 1)[0].strip() != b"application/x-www-form-urlencoded":
+            await _json(send, 415, {"detail": "Use the sign-in form"})
+            return
+        async with self._lock:
+            now = monotonic()
+            while self._login_recent and self._login_recent[0] <= now - 60:
+                self._login_recent.popleft()
+            if len(self._login_recent) >= 60:
+                await _json(send, 429, {"detail": "请稍后再试"})
+                return
+            self._login_recent.append(now)
+        data = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            data.extend(message.get("body", b""))
+            if len(data) > _LOGIN_MAX_BYTES:
+                await _json(send, 413, {"detail": "Sign-in form too large"})
+                return
+            if not message.get("more_body", False):
+                break
+        try:
+            fields = parse_qs(bytes(data).decode("utf-8"), strict_parsing=True, max_num_fields=2)
+            name, = fields["name"]
+            password, = fields["password"]
+        except (ValueError, KeyError, UnicodeError):
+            await _login_page(send, 401, error=True)
+            return
+        if not self._valid_credentials(name, password):
+            await _login_page(send, 401, error=True)
+            return
+        async with self._lock:
+            now = monotonic()
+            self._sessions = {key: value for key, value in self._sessions.items() if value[1] > now}
+            # A bounded number of sessions per account prevents unbounded state.
+            active = [key for key, value in self._sessions.items() if value[0] == name]
+            for old in active[:-3]:
+                self._sessions.pop(old, None)
+            self._sessions.pop(self._cookie_token(headers), None)
+            token = secrets.token_urlsafe(32)
+            self._sessions[token] = (name, now + _SESSION_SECONDS)
+        await _redirect(send, f"{_SESSION_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={_SESSION_SECONDS}")
 
     async def _lifetime(self, receive, send):
         while True:
@@ -140,10 +256,28 @@ class PreviewGateway:
             return
 
         headers = dict(scope.get("headers", []))
+        if path == "/beta/login":
+            if method == "GET":
+                await _login_page(send)
+            elif method == "POST":
+                await self._login(headers, receive, send)
+            else:
+                await _json(send, 405, {"detail": "Method not allowed"})
+            return
+        if path == "/beta/logout" and method == "POST":
+            if self._cross_site(headers):
+                await _json(send, 403, {"detail": "Cross-site logout refused"})
+                return
+            async with self._lock:
+                self._sessions.pop(self._cookie_token(headers), None)
+            await _redirect(send, f"{_SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=0")
+            return
         user = self._authorize(headers)
         if user is None:
-            await _json(send, 401, {"detail": "Invitation credentials required"},
-                        [(b"www-authenticate", b'Basic realm="DrugAgent beta", charset="UTF-8"')])
+            if method == "GET" and path == "/":
+                await _login_page(send)
+            else:
+                await _json(send, 401, {"detail": "Invitation credentials required"})
             return
 
         # Do not allow legacy GET analysis: state-changing calls must be POST.
