@@ -17,7 +17,8 @@ data/smiles_cache.json
 *.db-shm
 storage
 node_modules
-tests
+tests/*
+!tests/test_beta_preview.py
 docs
 .pytest_cache
 .coverage
