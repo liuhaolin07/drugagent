@@ -1,249 +1,667 @@
-"""Regression tests use real RDKit and ASGI; only remote model/data calls are replaced."""
+"""Comprehensive regression suite for DrugAgent v0.6 using real RDKit, SQLite, and FastAPI ASGI."""
+from __future__ import annotations
+
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
+import httpx
+from openai import BadRequestError
+from pydantic import SecretStr
+import pytest
 from rich.console import Console
-from agents import Agent
 
-from config import Settings, _load_env
+from drugagent.agents.base import AsyncAgent, ToolSpec
+from drugagent.agents.workflow import DiscoveryWorkflow
 from drugagent.api import create_app
-from drugagent.reports import ReportStore
+from drugagent.cli import run_cli
+from drugagent.config import EmbeddingConfig, ProviderConfig, Settings, load_env_file
+from drugagent.container import AppContainer
+from drugagent.errors import MissingProviderError, ProviderError
+from drugagent.llm.client import AsyncLLMClient, parse_json_object
+from drugagent.schemas import AnalysisRequest, CandidateInput, RunDetail
 from drugagent.service import AnalysisService
-from llm import LLMClient, MissingProviderError, ProviderError, parse_json
-from tools.molecules import mol_props
-from tools.retriever import Retriever
-from tools.cache import save_json
-from run import main
+from drugagent.storage.history import RunHistoryStore
+from drugagent.storage.reports import ReportStore
+from drugagent.tools.cache import save_json
+from drugagent.tools.chemistry import ChemistryToolkit, compute_mol_props
+from drugagent.tools.generation import analyze_generation, pick_parent
+from drugagent.tools.literature import KnowledgeBase, parse_pubmed_xml
+from drugagent.tools.retriever import HybridRetriever
 
-SMILES = 'COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1'
-PROVIDERS = [{'name':'glm', 'base_url':'https://example.invalid', 'model':'model', 'key':'test-only'}]
-
-
-class ConfigAndLLMTests(unittest.TestCase):
-    def test_env_loader_supports_quotes_comments_and_missing_files(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / '.env'
-            path.write_text('# comment\nexport A="one"\nB=two=three\n\n', encoding='utf-8')
-            self.assertEqual(_load_env(path), {'A':'one', 'B':'two=three'})
-            self.assertEqual(_load_env(path.parent / 'missing'), {})
-
-    def test_environment_settings_validate_port_and_relative_paths(self):
-        from config import BASE_DIR
-        with patch('config._ENV', {'DRUGAGENT_PORT':'9000', 'DRUGAGENT_REPORTS_DIR':'custom-reports',
-                                  'DRUGAGENT_CACHE_DIR':'runtime-cache'}):
-            configured = Settings.from_env()
-            self.assertEqual(configured.port, 9000)
-            self.assertEqual(configured.reports_dir, BASE_DIR / 'custom-reports')
-            self.assertEqual(configured.cache_dir, BASE_DIR / 'runtime-cache')
-        with patch('config._ENV', {'DRUGAGENT_PORT':'70000'}):
-            with self.assertRaises(ValueError):
-                Settings.from_env()
-
-    def test_missing_key_is_stable_and_embedding_falls_back(self):
-        client = LLMClient([])
-        for _ in range(2):
-            with self.assertRaises(MissingProviderError):
-                client.chat([])
-            self.assertIsNone(client.embed(['EGFR']))
-        self.assertIsNone(client._clients)
-
-    def test_provider_fallback_and_no_secret_in_error(self):
-        providers = PROVIDERS + [{**PROVIDERS[0], 'name':'deepseek'}]
-        failed = Mock()
-        failed.chat.completions.create.side_effect = RuntimeError('sensitive remote diagnostic')
-        success = Mock()
-        success.chat.completions.create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='ok'))])
-        client = LLMClient(providers, Mock(side_effect=[failed, success]))
-        self.assertEqual(client.chat([]), 'ok')
-        success.chat.completions.create.side_effect = RuntimeError('private')
-        with self.assertRaises(ProviderError) as caught:
-            client.chat([])
-        self.assertNotIn('sensitive', str(caught.exception))
-        self.assertNotIn('private', str(caught.exception))
-        self.assertNotIn('key', client.provider_status()[0])
-
-    def test_parse_json_accepts_fences_and_rejects_nonobjects(self):
-        self.assertEqual(parse_json('```json\n{"action":"final"}\n```'), {'action':'final'})
-        self.assertIsNone(parse_json('[]'))
-        self.assertIsNone(parse_json(None))
-
-    def test_bm25_search_without_credentials(self):
-        retriever = Retriever()
-        retriever.add([{'title':'unrelated', 'text':'aspirin platelet'},
-                       {'title':'EGFR kinase', 'text':'EGFR inhibitors resistance'}])
-        with patch('llm._default_client', LLMClient([])):
-            self.assertEqual(retriever.search('EGFR', top=1)[0]['title'], 'EGFR kinase')
-            self.assertEqual(retriever.search('EGFR', top=1)[0]['title'], 'EGFR kinase')
-
-    def test_agent_does_not_publish_empty_or_exhausted_conclusions(self):
-        for reply in ('{"action":"final","text":""}', '{"action":"unknown"}'):
-            agent = Agent('reviewer', 'review', chat_fn=lambda messages:reply)
-            with self.assertRaises(ProviderError):
-                agent.run('EGFR', verbose=False)
-        agent = Agent('reviewer', 'review', max_steps=1,
-                      chat_fn=lambda messages:'{"action":"tool","name":"unknown"}')
-        with self.assertRaises(ProviderError):
-            agent.run('EGFR', verbose=False)
+GEFITINIB_SMILES = "COc1cc2ncnc(Nc3ccc(F)c(Cl)c3)c2cc1OCCCN1CCOCC1"
+ASPIRIN_SMILES = "CC(=O)Oc1ccccc1C(=O)O"
 
 
-class ReportTests(unittest.TestCase):
-    def test_concurrent_json_writes_remain_valid_and_leave_no_temporaries(self):
-        with TemporaryDirectory() as directory:
-            path = Path(directory) / 'nested' / 'cache.json'
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(lambda value: save_json(path, {'value':value,'text':'EGFR'*100}), range(16)))
-            data = json.loads(path.read_text())
-            self.assertIn(data['value'], range(16))
-            self.assertEqual(data['text'], 'EGFR'*100)
-            self.assertEqual(list(Path(directory).glob('*.tmp')), [])
-
-    def test_concurrent_saves_are_unique_and_listable(self):
-        with TemporaryDirectory() as directory:
-            store = ReportStore(directory)
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                names = list(pool.map(lambda _: store.save('EGFR', {'report':{'text':'review', 'refs':'PMID:1'}}), range(12)))
-            self.assertEqual(len(set(names)), 12)
-            self.assertEqual(len(store.list()), 12)
-            for name in names:
-                text = store.resolve(name).read_text()
-                self.assertIn('review', text)
-                self.assertIn('PMID:1', text)
-            self.assertFalse(list(Path(directory).glob('*.tmp')))
-
-    def test_download_rejects_traversal_symlinks_and_nonreports(self):
-        with TemporaryDirectory() as directory:
-            report_directory = Path(directory) / 'reports'
-            report_directory.mkdir()
-            store = ReportStore(report_directory)
-            secret = Path(directory) / 'private.md'
-            try:
-                secret.write_text('outside')
-                (report_directory/'report_link.md').symlink_to(secret)
-                for name in ('../private.md', '/etc/passwd', 'notes.md', 'report_link.md'):
-                    with self.assertRaises(FileNotFoundError):
-                        store.resolve(name)
-                self.assertEqual(store.list(), [])
-            finally:
-                secret.unlink(missing_ok=True)
+def _make_provider(name: str = "glm", model: str = "glm-4-flash", key: str = "test-secret") -> ProviderConfig:
+    return ProviderConfig(
+        name=name,
+        base_url="https://example.invalid/v1",
+        model=model,
+        api_key=SecretStr(key),
+    )
 
 
-class PipelineTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.store = ReportStore(self.temp.name)
-        self.client = Mock()
-        self.client.available.return_value = True
-        self.client.provider_status.return_value = [{'name':'glm','model':'test','configured':True}]
-        self.client.chat.return_value = '{"action":"final","text":"真实数据解读"}'
-        self.service = AnalysisService(self.store, client=self.client,
-                                       candidates_loader=lambda:[{'name':'gefitinib'}])
-        self.pubmed = patch('tools.literature.search_pubmed', return_value={'results':[{'pmid':'123', 'title':'EGFR evidence', 'journal':'Test', 'year':'2025'}]})
-        self.pubmed.start(); self.addCleanup(self.pubmed.stop)
-        self.pubchem = patch('tools.molecules.smiles_from_pubchem', return_value=SMILES)
-        self.lookup = self.pubchem.start(); self.addCleanup(self.pubchem.stop)
-        self.embedding = patch('llm.embed', return_value=None)
-        self.embedding.start(); self.addCleanup(self.embedding.stop)
-
-    def test_pipeline_computes_data_once_and_saves_complete_report(self):
-        events = list(self.service.events('EGFR'))
-        self.assertEqual(events[-1]['type'], 'done')
-        stages = [e for e in events if e['type']=='stage']
-        self.assertEqual([e['stage'] for e in stages], ['literature','molecules','optimization','report'])
-        self.assertEqual([e['stage'] for e in events if e['type']=='progress'], [e['stage'] for e in stages])
-        self.lookup.assert_called_once_with('gefitinib')
-        expected = mol_props(SMILES)
-        self.assertEqual(stages[1]['molecules'][0]['MW'], expected['MW'])
-        self.assertIn(str(expected['MW']), stages[3]['text'])
-        self.assertEqual(stages[2]['stats']['generated'], 55)
-        self.assertEqual(stages[2]['stats']['filtered'], 48)
-        self.assertEqual(len(stages[2]['analogs']), 6)
-        self.assertIn('PMID:123', self.store.resolve(events[-1]['report_path']).read_text())
-        self.assertNotIn('tool_log', stages[0])
-
-    def test_missing_provider_fails_before_any_data_request(self):
-        self.service.client = LLMClient([])
-        events = list(self.service.events('EGFR'))
-        self.assertEqual(events, [{'type':'error', 'code':'missing_provider', 'message':str(MissingProviderError())}])
-        self.lookup.assert_not_called()
-        self.assertEqual(self.store.list(), [])
-
-    def test_failed_molecule_fetch_does_not_publish_report(self):
-        self.lookup.side_effect = RuntimeError('offline')
-        events = list(self.service.events('EGFR'))
-        self.assertEqual(events[-1]['code'], 'data_source_unavailable')
-        self.assertEqual(self.store.list(), [])
-        self.assertNotIn('done', [e['type'] for e in events])
-
-    def test_pubmed_failure_is_explicit_and_local_evidence_retained(self):
-        with patch('tools.literature.search_pubmed', side_effect=RuntimeError('offline')):
-            events = list(self.service.events('EGFR'))
-        self.assertEqual(events[-1]['type'], 'done')
-        literature = next(e for e in events if e.get('stage')=='literature' and e['type']=='stage')
-        self.assertTrue(literature['warnings'])
-
-    def test_incomplete_pipeline_never_reports_success(self):
-        incomplete = Mock()
-        incomplete.analyze_iter.return_value = iter([('literature', {'text':'partial'})])
-        self.service.team_factory = lambda: incomplete
-        with self.assertLogs('drugagent.service', level='ERROR'):
-            events = list(self.service.events('EGFR'))
-        self.assertEqual(events[-1]['code'], 'analysis_failed')
-        self.assertEqual(self.store.list(), [])
-
-    def test_cli_uses_same_service_and_exit_status(self):
-        output = StringIO()
-        self.assertEqual(main(['EGFR'], self.service, Console(file=output, width=100)), 0)
-        self.assertIn('报告已保存', output.getvalue())
-        self.service.client = LLMClient([])
-        self.assertEqual(main(['EGFR'], self.service, Console(file=StringIO())), 1)
-
-    def test_invalid_stage_order_never_reports_success(self):
-        wrong = Mock()
-        wrong.analyze_iter.return_value = iter([('report', {'text':'out of order'})])
-        self.service.team_factory = lambda: wrong
-        with self.assertLogs('drugagent.service', level='ERROR'):
-            events = list(self.service.events('EGFR'))
-        self.assertEqual(events[-1]['code'], 'analysis_failed')
-        self.assertEqual(self.store.list(), [])
-
-    def test_http_sse_report_download_and_validation(self):
-        with TestClient(create_app(service=self.service)) as client:
-            response = client.get('/api/run', params={'topic':'EGFR'})
-            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
-            self.assertEqual(events[-1]['type'], 'done')
-            self.assertIn('text/event-stream', response.headers['content-type'])
-            report = client.get(events[-1]['report_url'])
-            self.assertEqual(report.status_code, 200)
-            self.assertIn('PMID:123', report.text)
-            self.assertIn('attachment', report.headers['content-disposition'])
-            self.assertEqual(len(client.get('/api/reports').json()['reports']), 1)
-            for topic in ('', '   ', 'x'*201):
-                self.assertEqual(client.get('/api/run', params={'topic':topic}).status_code, 422)
-            self.assertEqual(client.get('/api/reports/report_missing.md').status_code, 404)
-
-    def test_offline_api_health_search_and_molecule_png(self):
-        self.service.client = LLMClient([])
-        with TestClient(create_app(service=self.service)) as client:
-            health = client.get('/api/health').json()
-            self.assertFalse(health['analysis_configured'])
-            self.assertNotIn('test-only', json.dumps(health))
-            self.assertTrue(client.get('/api/search', params={'query':'EGFR'}).json()['results'])
-            response = client.get('/api/molimg', params={'smiles':'CCO'})
-            self.assertEqual(response.status_code, 200)
-            self.assertTrue(response.content.startswith(b'\x89PNG\r\n\x1a\n'))
-            self.assertEqual(client.get('/api/molimg').status_code, 400)
-            self.assertEqual(client.get('/api/molimg', params={'smiles':'invalid'}).status_code, 404)
-            self.assertIn('/static/app.js', client.get('/').text)
-            self.assertEqual(client.get('/static/app.js').status_code, 200)
+def _mock_chat_response(content: str = "", tool_calls=None):
+    return SimpleNamespace(
+        choices=[
+            SimpleNamespace(
+                message=SimpleNamespace(content=content, tool_calls=tool_calls)
+            )
+        ]
+    )
 
 
-if __name__ == '__main__':
-    unittest.main()
+async def _async_stream(chunks: list[str]):
+    for piece in chunks:
+        yield SimpleNamespace(
+            choices=[SimpleNamespace(delta=SimpleNamespace(content=piece))]
+        )
+
+
+# ── Configuration & Provider Tests ──────────────────────────────────────────
+
+def test_env_loader_and_settings_support_custom_openai_compatible_endpoints(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nexport A="one"\nB=two=three\nDRUGAGENT_PORT=9001\n', encoding="utf-8")
+    assert load_env_file(env_file) == {"A": "one", "B": "two=three", "DRUGAGENT_PORT": "9001"}
+    assert load_env_file(tmp_path / "missing.env") == {}
+
+    settings = Settings.from_env(
+        environ={
+            "DRUGAGENT_LLM_BASE_URL": "http://127.0.0.1:11434/v1",
+            "DRUGAGENT_LLM_MODEL": "qwen2.5:14b",
+            "DRUGAGENT_LLM_NAME": "ollama",
+            "OPENAI_API_KEY": "sk-openai-test",
+            "DRUGAGENT_REPORTS_DIR": "custom-reports",
+            "DRUGAGENT_CACHE_DIR": "runtime-cache",
+        },
+        env_file=env_file,
+        base_dir=tmp_path,
+    )
+    assert settings.port == 9001
+    assert settings.reports_dir == tmp_path / "custom-reports"
+    assert settings.cache_dir == tmp_path / "runtime-cache"
+    names = [p.name for p in settings.providers]
+    assert names[:2] == ["ollama", "openai"]
+    assert settings.providers[0].configured is True  # keyless local Ollama works
+    assert settings.providers[1].configured is True
+    # Public metadata never exposes secret keys
+    dumped = json.dumps([p.public_metadata() for p in settings.providers])
+    assert "sk-openai-test" not in dumped
+
+    with pytest.raises(ValueError):
+        Settings.from_env(environ={"DRUGAGENT_PORT": "70000"}, env_file=tmp_path / "none", base_dir=tmp_path)
+
+
+def test_providers_json_override(tmp_path: Path):
+    cfg = Settings.from_env(
+        environ={
+            "DRUGAGENT_PROVIDERS_JSON": json.dumps(
+                [
+                    {
+                        "name": "openrouter",
+                        "base_url": "https://openrouter.ai/api/v1",
+                        "model": "anthropic/claude-3.5-sonnet",
+                        "api_key": "or-secret",
+                        "supports_tools": True,
+                    }
+                ]
+            )
+        },
+        env_file=tmp_path / "none",
+        base_dir=tmp_path,
+    )
+    assert len(cfg.providers) == 1
+    assert cfg.providers[0].name == "openrouter"
+    assert cfg.providers[0].configured is True
+
+
+# ── AsyncLLMClient & AsyncAgent Tests ───────────────────────────────────────
+
+async def test_llm_missing_key_and_fallback_without_secret_leak():
+    empty = AsyncLLMClient([])
+    for _ in range(2):
+        with pytest.raises(MissingProviderError):
+            await empty.chat([])
+        assert await empty.embed(["EGFR"]) is None
+
+    failed_sdk = Mock()
+    failed_sdk.chat.completions.create = AsyncMock(side_effect=RuntimeError("sensitive-upstream-key"))
+    ok_sdk = Mock()
+    ok_sdk.chat.completions.create = AsyncMock(return_value=_mock_chat_response("fallback ok"))
+
+    client = AsyncLLMClient(
+        [_make_provider("glm"), _make_provider("deepseek", "deepseek-chat")],
+        client_factory=Mock(side_effect=[failed_sdk, ok_sdk]),
+    )
+    assert await client.chat([{"role": "user", "content": "hi"}]) == "fallback ok"
+
+    ok_sdk.chat.completions.create = AsyncMock(side_effect=RuntimeError("private-diagnostic"))
+    with pytest.raises(ProviderError) as exc_info:
+        await client.chat([{"role": "user", "content": "hi"}])
+    assert "sensitive" not in str(exc_info.value)
+    assert "private-diagnostic" not in str(exc_info.value)
+    assert "api_key" not in client.provider_status()[0]
+
+
+async def test_llm_native_tools_bad_request_fallback_and_streaming():
+    req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    resp = httpx.Response(400, request=req)
+    bad_req = BadRequestError("tools unsupported", response=resp, body=None)
+
+    sdk = Mock()
+    sdk.chat.completions.create = AsyncMock(
+        side_effect=[
+            bad_req,
+            _mock_chat_response("plain chat recovered"),
+            _async_stream(["你好", "，", "DrugAgent"]),
+        ]
+    )
+    client = AsyncLLMClient([_make_provider("custom")], client_factory=Mock(return_value=sdk))
+
+    res = await client.complete(
+        [{"role": "user", "content": "test"}],
+        tools=[{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+    )
+    assert res.content == "plain chat recovered"
+    assert res.used_native_tools is False
+
+    collected = [chunk async for chunk in client.stream_text([{"role": "user", "content": "stream"}])]
+    assert "".join(collected) == "你好，DrugAgent"
+
+
+def test_parse_json_object_handles_fences_and_rejects_non_dicts():
+    assert parse_json_object('```json\n{"action":"final","text":"ok"}\n```') == {
+        "action": "final",
+        "text": "ok",
+    }
+    assert parse_json_object("[]") is None
+    assert parse_json_object(None) is None
+
+
+async def test_agent_native_tool_calling_and_streaming():
+    # 1) Native OpenAI tool calling loop
+    tool_call_obj = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="lookup", arguments='{"q": "EGFR"}'),
+    )
+    sdk = Mock()
+    sdk.chat.completions.create = AsyncMock(
+        side_effect=[
+            _mock_chat_response("", tool_calls=[tool_call_obj]),
+            _mock_chat_response("基于工具结果：EGFR T790M 由三代药物覆盖。"),
+        ]
+    )
+    llm = AsyncLLMClient([_make_provider()], client_factory=Mock(return_value=sdk))
+    seen_tools: list[str] = []
+
+    async def fake_lookup(q: str):
+        return {"hits": [f"result for {q}"]}
+
+    agent = AsyncAgent(
+        "文献检索员",
+        "你是检索专家",
+        llm,
+        tools=[
+            ToolSpec(
+                name="lookup",
+                description="检索",
+                parameters={"type": "object", "properties": {"q": {"type": "string"}}},
+                handler=fake_lookup,
+            )
+        ],
+    )
+    result = await agent.run(
+        "检索 EGFR",
+        on_tool_call=lambda name, _args: asyncio.sleep(0, result=seen_tools.append(name)),
+    )
+    assert seen_tools == ["lookup"]
+    assert "T790M" in result.text
+    assert len(result.tool_log) == 1 and result.tool_log[0]["ok"] is True
+
+    # 2) Tool-free streaming agent emits live chunks
+    sdk_stream = Mock()
+    sdk_stream.chat.completions.create = AsyncMock(return_value=_async_stream(["第一句。", "第二句。"]))
+    llm_stream = AsyncLLMClient([_make_provider()], client_factory=Mock(return_value=sdk_stream))
+    deltas: list[str] = []
+
+    async def collect_delta(chunk: str):
+        deltas.append(chunk)
+
+    reviewer = AsyncAgent("综合评审员", "你是评审专家", llm_stream)
+    review_res = await reviewer.run("输出结论", on_delta=collect_delta)
+    assert review_res.text == "第一句。第二句。"
+    assert deltas == ["第一句。", "第二句。"]
+
+
+async def test_agent_rejects_empty_unknown_and_exhausted_steps():
+    for bad_reply in ('{"action":"final","text":""}', '{"action":"unknown"}'):
+        sdk = Mock()
+        sdk.chat.completions.create = AsyncMock(return_value=_mock_chat_response(bad_reply))
+        llm = AsyncLLMClient([_make_provider()], client_factory=Mock(return_value=sdk))
+        # Disable streaming to test direct reply path
+        llm.providers[0].supports_streaming = False
+        agent = AsyncAgent("reviewer", "review", llm)
+        with pytest.raises(ProviderError):
+            await agent.run("EGFR")
+
+    sdk_loop = Mock()
+    sdk_loop.chat.completions.create = AsyncMock(
+        return_value=_mock_chat_response('{"action":"tool","name":"missing","args":{}}')
+    )
+    llm_loop = AsyncLLMClient([_make_provider()], client_factory=Mock(return_value=sdk_loop))
+    agent_loop = AsyncAgent(
+        "reviewer",
+        "review",
+        llm_loop,
+        tools=[ToolSpec("ping", "ping", {"type": "object"}, lambda: "pong")],
+        max_steps=1,
+    )
+    with pytest.raises(ProviderError):
+        await agent_loop.run("EGFR")
+
+
+# ── Chemistry, Generation & HybridRetriever Tests ───────────────────────────
+
+async def test_chemistry_rdkit_veber_lipinski_and_generation(tmp_path: Path):
+    props = compute_mol_props(GEFITINIB_SMILES)
+    assert props is not None
+    assert abs(props["MW"] - 446.91) < 0.05
+    assert props["lipinski_pass"] is True
+    assert props["lipinski_violations"] == 0
+    assert props["veber_pass"] is True
+    assert props["rotatable_bonds"] >= 0
+
+    gen = analyze_generation("gefitinib", GEFITINIB_SMILES, top_k=6, min_sim=0.4)
+    assert gen["ok"] is True
+    assert gen["stats"]["generated"] == 55
+    assert gen["stats"]["filtered"] == 48
+    assert len(gen["analogs"]) == 6
+    assert all("MW" in a and "dqed" in a and "smiles" in a for a in gen["analogs"])
+
+    # Preferred parent selection
+    chosen = pick_parent(
+        [
+            {"name": "gefitinib", "smiles": GEFITINIB_SMILES, "QED": 0.518, "lipinski_pass": True},
+            {"name": "aspirin", "smiles": ASPIRIN_SMILES, "QED": 0.550, "lipinski_pass": True},
+        ],
+        preferred_name="gefitinib",
+    )
+    assert chosen["name"] == "gefitinib"
+
+
+async def test_retriever_semantic_and_bm25_fallback(tmp_path: Path):
+    cache_path = tmp_path / "embed_cache.json"
+    docs = [
+        {"title": "aspirin", "text": "antiplatelet cyclooxygenase"},
+        {"title": "EGFR kinase", "text": "EGFR inhibitors T790M resistance"},
+    ]
+
+    # BM25 fallback when embed_fn returns None
+    retriever_bm25 = HybridRetriever(embed_fn=AsyncMock(return_value=None), cache_path=cache_path)
+    retriever_bm25.add(docs)
+    hits, mode = await retriever_bm25.search("EGFR", top=1)
+    assert mode == "bm25"
+    assert hits[0]["title"] == "EGFR kinase"
+
+    # Semantic mode + persistent hash cache
+    async def fake_embed(texts: list[str]):
+        return [[1.0, 0.0] if "EGFR" in t else [0.0, 1.0] for t in texts]
+
+    embed_spy = AsyncMock(side_effect=fake_embed)
+    retriever_sem = HybridRetriever(embed_fn=embed_spy, cache_path=cache_path)
+    retriever_sem.add(docs)
+    hits_sem, mode_sem = await retriever_sem.search("EGFR", top=1)
+    assert mode_sem == "semantic"
+    assert hits_sem[0]["title"] == "EGFR kinase"
+    calls_first = embed_spy.await_count
+    # Second identical search hits disk/memory cache with zero remote calls
+    await retriever_sem.search("EGFR", top=1)
+    assert embed_spy.await_count == calls_first
+
+
+def test_parse_pubmed_xml():
+    xml = b"""<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>40996745</PMID>
+    <Article><Journal><ISOAbbreviation>J Med Chem</ISOAbbreviation></Journal>
+    <ArticleTitle>Novel EGFR Inhibitors</ArticleTitle>
+    <Abstract><AbstractText>Potent activity against T790M.</AbstractText></Abstract>
+    <JournalIssue><PubDate><Year>2025</Year></PubDate></JournalIssue>
+    </Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"""
+    papers = parse_pubmed_xml(xml)
+    assert len(papers) == 1
+    assert papers[0]["pmid"] == "40996745"
+    assert papers[0]["journal"] == "J Med Chem"
+
+
+# ── Storage Security & SQLite Persistence Tests ─────────────────────────────
+
+def test_concurrent_cache_and_report_store_security(tmp_path: Path):
+    cache_path = tmp_path / "nested" / "cache.json"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(lambda v: save_json(cache_path, {"value": v, "text": "EGFR" * 50}), range(16)))
+    loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert loaded["value"] in range(16)
+    assert list(cache_path.parent.glob("*.tmp")) == []
+
+    report_dir = tmp_path / "reports"
+    store = ReportStore(report_dir)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        names = list(
+            pool.map(
+                lambda _: store.save("EGFR", {"report": {"text": "review", "refs": "PMID:1"}}),
+                range(10),
+            )
+        )
+    assert len(set(names)) == 10
+    assert len(store.list()) == 10
+    assert list(report_dir.glob("*.tmp")) == []
+
+    # Path traversal & symlink protection
+    secret = tmp_path / "private.md"
+    secret.write_text("secret", encoding="utf-8")
+    (report_dir / "report_link.md").symlink_to(secret)
+    for bad in ("../private.md", "/etc/passwd", "notes.md", "report_link.md"):
+        with pytest.raises(FileNotFoundError):
+            store.resolve(bad)
+
+
+def test_sqlite_run_history_persistence_and_search(tmp_path: Path):
+    db = tmp_path / "history.db"
+    store = RunHistoryStore(db)
+    detail = RunDetail(
+        run_id="run_001",
+        topic="EGFR T790M 耐药",
+        status="completed",
+        candidate_count=2,
+        candidate_names=["gefitinib", "osimertinib"],
+        parent_name="gefitinib",
+        elapsed=12.4,
+        report_path="report_test.md",
+        provider_model="glm/glm-4-flash",
+        created_at="2026-12-23T04:00:00+00:00",
+        options={"top_k": 6, "min_sim": 0.4},
+        stages={"literature": {"text": "摘要"}, "report": {"text": "报告"}},
+    )
+    store.save_run(detail)
+
+    # Simulate process restart with brand new RunHistoryStore instance
+    reopened = RunHistoryStore(db)
+    assert reopened.count() == 1
+    assert len(reopened.list_runs(query="T790M")) == 1
+    assert len(reopened.list_runs(query="nonexistent")) == 0
+    fetched = reopened.get_run("run_001")
+    assert fetched is not None
+    assert fetched.stages["report"]["text"] == "报告"
+    assert reopened.delete_run("run_001") is True
+    assert reopened.get_run("run_001") is None
+
+
+# ── End-to-End Pipeline, FastAPI HTTP/SSE/POST & CLI Tests ──────────────────
+
+def _build_test_container(tmp_path: Path, *, configured: bool = True, pubmed_fail: bool = False, pubchem_fail: bool = False):
+    repo_root = Path(__file__).resolve().parents[1]
+    providers = [_make_provider("glm", "test-model", "test-key")] if configured else []
+    settings = Settings(
+        base_dir=repo_root,
+        data_dir=repo_root / "data",
+        web_dir=repo_root / "web",
+        reports_dir=tmp_path / "reports",
+        cache_dir=tmp_path / "cache",
+        history_db_path=tmp_path / "history.db",
+        providers=providers,
+    )
+
+    def _fake_chat_create(**kwargs):
+        if kwargs.get("stream"):
+            return _async_stream(["真实数据", "解读结论"])
+        return _mock_chat_response('{"query": "EGFR inhibitors"}')
+
+    sdk = Mock()
+    sdk.chat.completions.create = AsyncMock(side_effect=_fake_chat_create)
+    llm = AsyncLLMClient(providers, client_factory=Mock(return_value=sdk))
+
+    container = AppContainer.build(settings, llm=llm)
+    container.chemistry.load_default_candidates = lambda: [{"name": "gefitinib"}]
+    if pubchem_fail:
+        container.chemistry.fetch_smiles_from_pubchem = AsyncMock(side_effect=RuntimeError("pubchem offline"))
+    else:
+        container.chemistry.fetch_smiles_from_pubchem = AsyncMock(return_value=GEFITINIB_SMILES)
+
+    if pubmed_fail:
+        container.knowledge.search_pubmed = AsyncMock(side_effect=RuntimeError("pubmed offline"))
+    else:
+        container.knowledge.search_pubmed = AsyncMock(
+            return_value={
+                "results": [
+                    {"pmid": "123456", "title": "EGFR TKI Evidence", "journal": "JMC", "year": "2026"}
+                ],
+                "cached_new": 1,
+            }
+        )
+    return container
+
+
+async def test_pipeline_streams_deltas_computes_once_and_persists_sqlite_and_markdown(tmp_path: Path):
+    container = _build_test_container(tmp_path)
+    try:
+        events = [e async for e in container.service.stream_events("EGFR 抑制剂")]
+        assert events[0]["type"] == "start"
+        assert events[-1]["type"] == "done"
+        stages = [e for e in events if e["type"] == "stage"]
+        deltas = [e for e in events if e["type"] == "delta"]
+        assert [s["stage"] for s in stages] == ["literature", "molecules", "optimization", "report"]
+        assert len(deltas) > 0
+        container.chemistry.fetch_smiles_from_pubchem.assert_awaited_once_with("gefitinib")
+
+        expected = compute_mol_props(GEFITINIB_SMILES)
+        assert stages[1]["molecules"][0]["MW"] == expected["MW"]
+        assert str(expected["MW"]) in stages[3]["text"]
+        assert stages[2]["stats"]["generated"] == 55
+        assert len(stages[2]["analogs"]) == 6
+
+        # Persisted both to Markdown and SQLite
+        report_file = container.reports.resolve(events[-1]["report_path"])
+        assert "PMID:123456" in report_file.read_text(encoding="utf-8")
+        persisted = container.history.get_run(events[-1]["run_id"])
+        assert persisted is not None
+        assert persisted.parent_name == "gefitinib"
+        assert persisted.stages["optimization"]["stats"]["filtered"] == 48
+    finally:
+        await container.aclose()
+
+
+async def test_custom_smiles_candidates_bypass_pubchem(tmp_path: Path):
+    container = _build_test_container(tmp_path, pubchem_fail=True)
+    try:
+        req = AnalysisRequest(
+            topic="自定义口服小分子对比",
+            candidates=[
+                CandidateInput(name="aspirin", smiles=ASPIRIN_SMILES),
+                CandidateInput(name="gefitinib_custom", smiles=GEFITINIB_SMILES),
+            ],
+            top_k=4,
+            min_sim=0.45,
+            parent_name="gefitinib_custom",
+        )
+        events = [e async for e in container.service.stream_events(req)]
+        assert events[-1]["type"] == "done"
+        container.chemistry.fetch_smiles_from_pubchem.assert_not_called()
+        opt_stage = next(e for e in events if e.get("stage") == "optimization" and e["type"] == "stage")
+        assert opt_stage["parent"] == "gefitinib_custom"
+        assert len(opt_stage["analogs"]) <= 4
+    finally:
+        await container.aclose()
+
+
+async def test_failure_semantics_missing_provider_pubchem_pubmed_and_incomplete(tmp_path: Path):
+    # 1) Missing provider fails before any data lookup
+    c_missing = _build_test_container(tmp_path / "m", configured=False)
+    try:
+        events = [e async for e in c_missing.service.stream_events("EGFR")]
+        assert len(events) == 1
+        assert events[0]["type"] == "error" and events[0]["code"] == "missing_provider"
+        c_missing.chemistry.fetch_smiles_from_pubchem.assert_not_called()
+        assert c_missing.reports.list() == []
+        assert c_missing.history.count() == 0
+    finally:
+        await c_missing.aclose()
+
+    # 2) All candidates failing aborts without publishing report
+    c_mol_fail = _build_test_container(tmp_path / "f", pubchem_fail=True)
+    try:
+        events = [e async for e in c_mol_fail.service.stream_events("EGFR")]
+        assert events[-1]["type"] == "error"
+        assert events[-1]["code"] == "data_source_unavailable"
+        assert c_mol_fail.reports.list() == []
+        assert c_mol_fail.history.count() == 0
+    finally:
+        await c_mol_fail.aclose()
+
+    # 3) PubMed failure emits explicit warning but still completes with local evidence
+    c_pub_fail = _build_test_container(tmp_path / "p", pubmed_fail=True)
+    try:
+        events = [e async for e in c_pub_fail.service.stream_events("EGFR")]
+        assert events[-1]["type"] == "done"
+        lit_stage = next(e for e in events if e.get("stage") == "literature" and e["type"] == "stage")
+        assert lit_stage["warnings"]
+    finally:
+        await c_pub_fail.aclose()
+
+    # 4) Out-of-order/incomplete workflow never saves report
+    c_bad_seq = _build_test_container(tmp_path / "s")
+    try:
+        async def broken_stream(_req, _cands):
+            yield {"type": "stage", "stage": "report", "status": "done", "payload": {"text": "bad"}}
+
+        c_bad_seq.workflow.stream_stages = broken_stream
+        events = [e async for e in c_bad_seq.service.stream_events("EGFR")]
+        assert events[-1]["type"] == "error"
+        assert events[-1]["code"] == "analysis_failed"
+        assert c_bad_seq.reports.list() == []
+    finally:
+        await c_bad_seq.aclose()
+
+
+def test_http_rest_sse_post_runs_offline_inspector_and_history(tmp_path: Path):
+    container = _build_test_container(tmp_path)
+    app = create_app(container=container)
+
+    with TestClient(app) as client:
+        # Static & favicon
+        assert client.get("/").status_code == 200
+        assert "/static/app.js" in client.get("/").text
+        assert client.get("/static/components.js").status_code == 200
+        assert client.get("/favicon.ico").status_code == 200
+
+        # Health & candidates presets
+        health = client.get("/api/health").json()
+        assert health["analysis_configured"] is True
+        assert health["capabilities"]["custom_candidates"] is True
+        assert "test-key" not in json.dumps(health)
+
+        cands = client.get("/api/candidates").json()
+        assert len(cands["presets"]) >= 3
+
+        # Local search
+        search = client.get("/api/search", params={"query": "EGFR"}).json()
+        assert search["mode"] == "bm25"
+        assert len(search["results"]) > 0
+
+        # Molecule PNG & offline inspector
+        png = client.get("/api/molimg", params={"smiles": "CCO"})
+        assert png.status_code == 200
+        assert png.content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert client.get("/api/molimg").status_code == 400
+        assert client.get("/api/molimg", params={"smiles": "not-a-smiles"}).status_code == 404
+
+        inspected = client.post(
+            "/api/molecules/inspect",
+            json={"name": "Gefitinib", "smiles": GEFITINIB_SMILES, "include_analogs": True, "top_k": 3},
+        )
+        assert inspected.status_code == 200
+        insp_data = inspected.json()
+        assert insp_data["molecule"]["lipinski_pass"] is True
+        assert len(insp_data["optimization"]["analogs"]) == 3
+
+        assert (
+            client.post("/api/molecules/inspect", json={"name": "bad", "smiles": "invalid###"}).status_code
+            == 422
+        )
+
+        # Legacy GET SSE run + validation
+        for bad_topic in ("", "   ", "x" * 201):
+            assert client.get("/api/run", params={"topic": bad_topic}).status_code == 422
+
+        get_sse = client.get("/api/run", params={"topic": "EGFR 抑制剂"})
+        assert get_sse.status_code == 200
+        assert "text/event-stream" in get_sse.headers["content-type"]
+        get_events = [json.loads(line[6:]) for line in get_sse.text.splitlines() if line.startswith("data: ")]
+        assert get_events[-1]["type"] == "done"
+
+        # New POST /api/runs with custom SMILES
+        post_sse = client.post(
+            "/api/runs",
+            json={
+                "topic": "阿司匹林类药性测试",
+                "candidates": [{"name": "aspirin", "smiles": ASPIRIN_SMILES}],
+                "top_k": 3,
+                "min_sim": 0.3,
+            },
+        )
+        assert post_sse.status_code == 200
+        post_events = [json.loads(line[6:]) for line in post_sse.text.splitlines() if line.startswith("data: ")]
+        assert post_events[-1]["type"] == "done"
+        run_id = post_events[-1]["run_id"]
+
+        # Persisted SQLite run history CRUD + Markdown report download
+        runs = client.get("/api/runs").json()["runs"]
+        assert len(runs) == 2
+        detail = client.get(f"/api/runs/{run_id}").json()
+        assert detail["topic"] == "阿司匹林类药性测试"
+        assert detail["stages"]["molecules"]["molecules"][0]["name"] == "aspirin"
+
+        report = client.get(post_events[-1]["report_url"])
+        assert report.status_code == 200
+        assert "attachment" in report.headers["content-disposition"]
+        assert client.get("/api/reports/report_missing.md").status_code == 404
+
+        assert client.delete(f"/api/runs/{run_id}").status_code == 200
+        assert client.get(f"/api/runs/{run_id}").status_code == 404
+
+
+async def test_cli_runs_custom_smiles_and_history(tmp_path: Path):
+    container = _build_test_container(tmp_path)
+    try:
+        buf = StringIO()
+        code = await run_cli(
+            ["自定义 CLI 测试", "--smiles", f"aspirin={ASPIRIN_SMILES}", "--top-k", "3"],
+            container=container,
+            console=Console(file=buf, width=100),
+        )
+        assert code == 0
+        assert "报告已保存" in buf.getvalue()
+
+        hist_buf = StringIO()
+        hist_code = await run_cli(
+            ["--history"],
+            container=container,
+            console=Console(file=hist_buf, width=120),
+        )
+        assert hist_code == 0
+        assert "自定义 CLI 测试" in hist_buf.getvalue()
+    finally:
+        await container.aclose()
+
+    c_empty = _build_test_container(tmp_path / "empty", configured=False)
+    try:
+        err_code = await run_cli(["EGFR"], container=c_empty, console=Console(file=StringIO()))
+        assert err_code == 1
+    finally:
+        await c_empty.aclose()

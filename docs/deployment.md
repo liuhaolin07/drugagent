@@ -100,9 +100,9 @@ docker compose down
 python3 scripts/package_release.py
 ```
 
-默认输出 `dist/DrugAgent-v0.5.0.zip`，包含当前工作目录中的发布代码与部署文件。脚本使用明确的文件清单；不会打包 `.env`、本机虚拟环境、缓存、报告、Git 数据或浏览器截图。交付包不是容器离线镜像，首次运行仍需联网构建。
+默认输出 `dist/DrugAgent-v0.6.0.zip`，包含当前工作目录中的发布代码与部署文件。脚本使用明确的文件清单；不会打包 `.env`、本机虚拟环境、缓存、报告、SQLite 运行库、Git 数据或浏览器截图。交付包不是容器离线镜像，首次运行仍需联网构建。
 
-`requirements.lock` 固定本次验证的 Python 包版本与 SHA-256 哈希；Docker 安装时强制校验。更新依赖时应重新生成锁定文件并验证，再打包分发。
+项目依赖由 `pyproject.toml` 与 `requirements.txt` 统一声明，支持 Linux / macOS / Windows（含 x86_64 与 ARM）跨平台构建。
 
 ## 验证范围
 

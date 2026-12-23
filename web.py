@@ -1,9 +1,7 @@
-"""Compatibility entry point: python web.py or uvicorn web:app."""
-from config import settings
-from drugagent.api import create_app
+"""Compatibility entry point: `python web.py` or `uvicorn web:app`."""
+from drugagent.web import app, main
 
-app = create_app()
+__all__ = ["app", "main"]
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
+    main()

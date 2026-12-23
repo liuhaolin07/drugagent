@@ -2,12 +2,12 @@
 
 ## 给本地 Agent 的任务
 
-在用户本机部署 DrugAgent v0.5，默认优先使用 Docker Compose。先完成无需模型密钥的本地功能验收，再复用本机已有的模型凭证验证真实在线分析。不要把健康检查成功当作完整分析成功。除非用户明确要求服务器或域名部署，否则先完成本机运行。
+在用户本机部署 DrugAgent v0.6，默认优先使用 Docker Compose。先完成无需模型密钥的本地功能验收，再复用本机已有的模型凭证验证真实在线分析。不要把健康检查成功当作完整分析成功。除非用户明确要求服务器或域名部署，否则先完成本机运行。
 
-本次交付分支：`codex/platform-deployment-handoff`。
+本次交付分支：`main`。
 
 ```text
-请部署 https://github.com/liuhaolin07/drugagent 的 codex/platform-deployment-handoff 分支。
+请部署 https://github.com/liuhaolin07/drugagent 的 main 分支。
 先读 docs/LOCAL_AGENT_HANDOFF.md 和 docs/deployment.md，按交接文档完成本机启动、
 基础功能与真实分析验收，遇到环境问题继续诊断解决，不要只给出操作计划。
 已有目录请保留修改；密钥只使用本机环境变量或未跟踪的 .env，不要在聊天或日志中输出。
@@ -18,7 +18,7 @@
 首次部署：
 
 ```bash
-git clone --branch codex/platform-deployment-handoff --single-branch https://github.com/liuhaolin07/drugagent.git
+git clone https://github.com/liuhaolin07/drugagent.git
 cd drugagent
 ```
 
@@ -28,13 +28,13 @@ cd drugagent
 
 | 资源 | 作用 |
 | --- | --- |
+| `pyproject.toml` / `requirements.txt` | 统一包元数据、CLI 入口与依赖声明 |
 | `Dockerfile` | Python 3.12、RDKit 系统库、非 root 用户和构建期绘图检查 |
-| `compose.yaml` | 启动端口、模型变量、健康检查、自动重启和持久卷 |
-| `requirements.lock` | 已验证的依赖版本与 SHA-256 哈希 |
+| `compose.yaml` | 启动端口、任意 OpenAI 兼容模型变量、健康检查、自动重启和持久卷 |
 | `.env.example` | 本机/服务端配置模板，不含密钥 |
 | `start.bat` / `scripts/start.sh` | Windows / macOS、Linux 启动入口 |
 | `docs/deployment.md` | 服务器、域名、SSE 代理、持久化与排错 |
-| `tests/test_platform.py` | 19 项后端回归测试 |
+| `tests/test_platform.py` | 17 项 pytest 回归测试（含异步 LLM、Tool Calling、RDKit、SQLite 与 HTTP/SSE） |
 | `tests/browser_smoke.cjs` | 可选 Chromium/Playwright 页面回归 |
 | `scripts/package_release.py` | 可选源码交付包生成，不包含密钥与运行数据 |
 
@@ -147,11 +147,11 @@ curl --no-buffer --max-time 600 --get --data-urlencode "topic=EGFR 抑制剂" ht
 ```bash
 python3 -m venv .venv
 # Linux/macOS 使用 .venv/bin/python；Windows 使用 .venv/Scripts/python.exe
-.venv/bin/python -m pip install --require-hashes -r requirements.lock
-.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/pytest -v
 ```
 
-某些较旧的 FastAPI/Starlette 版本需要 `requirements-dev.txt` 中的 httpx；本次锁定版本已经可以运行测试。不要为了让检查通过而替换真实计算或禁用断言。Docker 流程验证通过后，没有改代码时不要求宿主机重复安装依赖。
+不要为了让检查通过而替换真实计算或禁用断言。Docker 流程验证通过后，没有改代码时不要求宿主机重复安装依赖。
 
 ## 7. 停止、更新与交付反馈
 
