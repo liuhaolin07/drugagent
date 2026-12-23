@@ -15,21 +15,26 @@ def credentials(user, password=PASSWORD):
     return (b"authorization", b"Basic " + token)
 
 
-async def request(gateway, path="/", method="GET", user=None, extra=()):
+async def raw_request(gateway, path="/", method="GET", user=None, extra=(), body=b""):
     headers = list(extra)
     if user:
         headers.append(credentials(user))
     output = []
 
     async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.request", "body": body, "more_body": False}
 
     async def send(message):
         output.append(message)
 
     await gateway(dict(type="http", method=method, path=path, headers=headers),
                   receive, send)
-    return output[0]["status"], json.loads(output[1]["body"])
+    return output[0]["status"], dict(output[0]["headers"]), output[1]["body"]
+
+
+async def request(gateway, path="/", method="GET", user=None, extra=()):
+    status, _, body = await raw_request(gateway, path, method, user, extra)
+    return status, json.loads(body)
 
 
 class PreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -54,11 +59,46 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_and_authentication(self):
         self.assertEqual((await request(self.gateway, "/healthz"))[0], 200)
-        self.assertEqual((await request(self.gateway, "/"))[0], 401)
-        self.assertEqual((await request(self.gateway, "/", extra=[
+        self.assertEqual((await request(self.gateway, "/api/runs"))[0], 401)
+        self.assertEqual((await request(self.gateway, "/api/runs", extra=[
             credentials("test1", "wrong")
         ]))[0], 401)
+        status, headers, body = await raw_request(self.gateway, "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"text/html", headers[b"content-type"])
+        self.assertIn(b'<form action="/beta/login"', body)
+        self.assertNotIn(b"www-authenticate", headers)
         self.assertEqual(self.created, [])
+
+    async def test_browser_login_logout_and_account_separation(self):
+        form = [(b"content-type", b"application/x-www-form-urlencoded")]
+        status, _, _ = await raw_request(
+            self.gateway, "/beta/login", "POST", extra=form,
+            body=b"name=test1&password=wrong")
+        self.assertEqual(status, 401)
+        status, _, _ = await raw_request(
+            self.gateway, "/beta/login", "POST", extra=form + [(b"sec-fetch-site", b"cross-site")],
+            body=f"name=test1&password={PASSWORD}".encode())
+        self.assertEqual(status, 403)
+        status, headers, _ = await raw_request(
+            self.gateway, "/beta/login", "POST", extra=form,
+            body=f"name=test1&password={PASSWORD}".encode())
+        self.assertEqual(status, 303)
+        self.assertEqual(headers[b"location"], b"/")
+        cookie = headers[b"set-cookie"]
+        for flag in (b"Secure", b"HttpOnly", b"SameSite=Strict", b"Path=/"):
+            self.assertIn(flag, cookie)
+        self.assertNotIn(PASSWORD.encode(), cookie)
+        auth = [(b"cookie", cookie.split(b";", 1)[0])]
+        self.assertEqual((await request(self.gateway, "/api/runs", extra=auth)),
+                         (200, {"user": "test1", "runs": 0}))
+        self.assertEqual((await request(self.gateway, "/api/runs", "POST", extra=auth))[0], 200)
+        self.assertEqual((await request(self.gateway, "/api/runs", user="test2")),
+                         (200, {"user": "test2", "runs": 0}))
+        status, headers, _ = await raw_request(self.gateway, "/beta/logout", "POST", extra=auth)
+        self.assertEqual(status, 303)
+        self.assertIn(b"Max-Age=0", headers[b"set-cookie"])
+        self.assertEqual((await request(self.gateway, "/api/runs", extra=auth))[0], 401)
 
     async def test_account_separation(self):
         result = await request(self.gateway, "/api/runs", "POST", "test1")
