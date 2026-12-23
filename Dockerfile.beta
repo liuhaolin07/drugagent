@@ -19,7 +19,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml requirements.txt LICENSE README.md ./
-RUN python -m pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt pytest==8.3.5 pytest-asyncio==0.25.3
 
 RUN groupadd --gid 10001 drugagent \
     && useradd --uid 10001 --gid drugagent --create-home drugagent \
@@ -30,12 +30,13 @@ COPY --chown=drugagent:drugagent web.py run.py check_env.py ./
 COPY --chown=drugagent:drugagent drugagent/ ./drugagent/
 COPY --chown=drugagent:drugagent web/ ./web/
 COPY --chown=drugagent:drugagent data/ ./data/
-COPY --chown=drugagent:drugagent tests/test_beta_preview.py ./tests/test_beta_preview.py
+COPY --chown=drugagent:drugagent tests/test_beta_preview.py tests/test_platform.py ./tests/
 
 RUN python -m pip install --no-cache-dir --no-deps .
 USER drugagent
 RUN python -c "from drugagent.api import create_app; from rdkit import Chem; from rdkit.Chem import Draw; assert create_app().title == 'DrugAgent'; assert Draw.MolToImage(Chem.MolFromSmiles('CCO')).size == (300, 300)"
 RUN python -m unittest discover -s tests -p test_beta_preview.py -v
+RUN python -m pytest -q tests/test_platform.py
 
 EXPOSE 8077
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
